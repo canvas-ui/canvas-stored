@@ -75,7 +75,9 @@ test('S3 polling does not turn failed listing or unreadable objects into deletes
     await s3.poll(); const deleted = []; s3.on('file:unlink', e => deleted.push(e.key));
     client.objects.delete('scope/a'); client.listFailure = true;
     assert.equal(await s3.poll(), false); assert.deepEqual(deleted, []);
-    client.listFailure = false; client.failKey = 'scope/b';
+    // An unchanged object is not read again; a changed one that cannot be read
+    // leaves the poll incomplete.
+    client.listFailure = false; client.failKey = 'scope/b'; client.add('scope/b', 'changed');
     assert.equal(await s3.poll(), false); assert.deepEqual(deleted, []);
     client.failKey = null; assert.equal(await s3.poll(), true); assert.deepEqual(deleted, ['a']);
 });
@@ -87,6 +89,92 @@ test('S3 scan catches changed bytes with unchanged size/time and mid-read edits'
     assert.notEqual((await s3.scan()).files[0].checksums.sha256, first.files[0].checksums.sha256);
     client.add('scope/a', 'third'); client.afterGet = key => client.add(key, 'raced');
     const raced = await s3.scan(); assert.equal(raced.complete, false); assert.equal(raced.files[0].checksums, null);
+});
+test('S3 scan takes the SHA-256 the endpoint holds, reads the bytes only when there is none, and then only lists', async t => {
+    const client = new FakeS3(), s3 = driver(client); t.after(() => s3.stop());
+    const base64 = data => createHash('sha256').update(data).digest('base64');
+    for (const name of ['native', 'carried', 'parts', 'plain', 'untyped']) client.add(`scope/${name}`, name);
+    client.objects.get('scope/native').ChecksumSHA256 = base64('native');
+    // User metadata another tool carried over from the bytes it replaced.
+    client.objects.get('scope/carried').Metadata = { sha256: hash('what was here before') };
+    // A multipart checksum is a checksum of part checksums, not the object's.
+    Object.assign(client.objects.get('scope/parts'), { ChecksumSHA256: `${base64('some parts')}-2`, ChecksumType: 'COMPOSITE' });
+    Object.assign(client.objects.get('scope/untyped'), { ContentType: 'application/octet-stream', ChecksumSHA256: base64('untyped') });
+    const reads = () => client.calls.splice(0).filter(c => c.op === 'GetObjectCommand').map(c => `${c.input.Key} ${c.input.Range || 'whole'}`).sort();
+    const first = await s3.scan();
+    assert.equal(first.complete, true);
+    for (const row of first.files) assert.equal(row.checksums.sha256, hash(row.key));
+    assert.equal(first.files.find(row => row.key === 'untyped').mimeType, 'text/plain');
+    assert.deepEqual(reads(), ['scope/carried whole', 'scope/parts whole', 'scope/plain whole', 'scope/untyped bytes=0-6']);
+    // The same bytes written again keep their ETag: nothing is read.
+    client.add('scope/plain', 'plain'); client.objects.get('scope/plain').LastModified = new Date(1800000000000);
+    const second = await s3.scan();
+    assert.deepEqual([...new Set(client.calls.splice(0).map(c => c.op))], ['ListObjectsV2Command']);
+    assert.equal(second.files.find(row => row.key === 'plain').modified, 1800000000000);
+    for (const row of second.files) assert.equal(row.checksums.sha256, hash(row.key));
+});
+test('S3 endpoint that refuses the checksum request header is asked without it', async t => {
+    const client = new FakeS3(); client.refuseChecksumMode = true;
+    const s3 = driver(client); t.after(() => s3.stop());
+    client.add('scope/a', 'a'); client.add('scope/b', 'b');
+    const scan = await s3.scan();
+    assert.equal(scan.complete, true);
+    assert.deepEqual(scan.files.map(row => row.checksums.sha256), [hash('a'), hash('b')]);
+    client.add('scope/a', 'changed'); client.calls.length = 0;
+    assert.equal((await s3.scan()).files[0].checksums.sha256, hash('changed'));
+    assert.equal(client.calls.some(c => c.input.ChecksumMode), false);
+});
+test('Stored keeps S3 checksums across a restart: a scan or a poll of an unchanged prefix only lists it', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'stored-s3-scan-'));
+    const client = new FakeS3();
+    const open = () => {
+        const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
+        stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client });
+        return stored;
+    };
+    let stored = open(); t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
+    const ops = () => [...new Set(client.calls.splice(0).map(c => c.op))];
+    for (const name of ['a', 'b', 'c']) client.add(`scope/${name}.txt`, name);
+    assert.equal((await stored.scan('s3:test')).count, 3);
+    assert.ok(ops().includes('GetObjectCommand'));
+
+    await stored.stop(); stored = open();
+    const again = await stored.scan('s3:test');
+    assert.equal(again.complete, true);
+    assert.deepEqual(again.files.map(row => row.checksums.sha256), ['a', 'b', 'c'].map(hash));
+    assert.deepEqual(ops(), ['ListObjectsV2Command']);
+
+    await stored.stop(); stored = open();
+    const added = []; stored.on('file:add', event => added.push(event.key));
+    assert.equal(await stored.getBackend('s3:test').poll(), true);
+    assert.deepEqual(ops(), ['ListObjectsV2Command']);
+
+    // Other bytes at a key are read, and only that key.
+    client.add('scope/b.txt', 'B');
+    const changed = await stored.scan('s3:test');
+    assert.equal(changed.files.find(row => row.key === 'b.txt').checksums.sha256, hash('B'));
+    assert.deepEqual(client.calls.splice(0).filter(c => c.op === 'GetObjectCommand').map(c => c.input.Key), ['scope/b.txt']);
+    assert.equal((await stored.stat('s3:test:b.txt')).id, `sha256:${hash('B')}`);
+    assert.equal(await stored.stat(`sha256:${hash('b')}`), null);
+});
+test('objects Stored placed on an S3 path are known to the next scan from the listing alone', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'stored-s3-own-'));
+    const client = new FakeS3();
+    const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
+    t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
+    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client });
+    const upload = await stored.put(Buffer.from('copied'), { backends: ['data'], key: 'staged' });
+    stored.replicas.submit({ id: 'copy', owner: 'doc:1', contentId: upload.id, source: { backend: 'data', key: 'staged' },
+        replicas: [{ backend: 's3:test', key: 'Reports/copied.txt', mirror: false }] });
+    await stored.replicas.drain();
+    assert.equal(stored.replicas.get('copy').state, 'complete');
+    assert.equal((await stored.writeObject('s3:test', 'Reports/written.txt', Buffer.from('written'), { ifNoneMatch: '*' })).ok, true);
+    client.calls.length = 0;
+    const scan = await stored.scan('s3:test');
+    assert.equal(scan.complete, true);
+    assert.deepEqual(scan.files.map(row => [row.key, row.checksums.sha256]), [['Reports/copied.txt', hash('copied')], ['Reports/written.txt', hash('written')]]);
+    assert.deepEqual([...new Set(client.calls.map(c => c.op))], ['ListObjectsV2Command']);
 });
 test('S3 incomplete pagination is reported as incomplete, not an empty backend', async t => {
     const client = new FakeS3(), original = client.send.bind(client);

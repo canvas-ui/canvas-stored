@@ -4,6 +4,8 @@ export const credentials = { accessKeyId: 'test-key', secretAccessKey: 'test-sec
 const fail = (name, status) => Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
 export class FakeS3 {
     objects = new Map(); calls = []; versioned = false; objectLock = false; versions = []; uploads = new Map(); ignoreConditional = false; checksums = false; listFailure = false; failKey = null; pageSize = 2; clock = 0; afterGet = null;
+    // An endpoint that answers 400 to request headers it does not implement.
+    refuseChecksumMode = false;
     add(key, value) {
         const data = Buffer.from(value);
         this.objects.set(key, { data, ETag: `"${createHash('md5').update(data).digest('hex')}-2"`, LastModified: new Date(1700000000000 + ++this.clock), ContentType: 'text/plain' });
@@ -63,6 +65,7 @@ export class FakeS3 {
         }
         if (op === 'AbortMultipartUploadCommand') { this.uploads.delete(input.UploadId); return {}; }
         if (!row) throw fail('NoSuchKey', 404);
+        if (op === 'HeadObjectCommand' && input.ChecksumMode && this.refuseChecksumMode) throw fail('BadRequest', 400);
         if (op === 'HeadObjectCommand') return { ...row, ContentLength: row.data.length, ChecksumSHA256: input.ChecksumMode === 'ENABLED' ? row.ChecksumSHA256 : undefined };
         if (op === 'GetObjectCommand') {
             if (input.IfMatch && input.IfMatch !== row.ETag) throw fail('PreconditionFailed', 412);

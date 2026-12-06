@@ -12,6 +12,10 @@ const PROBES = '.canvas-probe/';
 // `<blob key>.json` is the optional sidecar of a blob in `mode: 'cas'`.
 const SIDECAR = '.json';
 const SHA256 = /^[a-f0-9]{64}$/;
+// Base64 of 32 bytes. The checksum of a multipart upload is a checksum of part
+// checksums and ends in `-<parts>`.
+const NATIVE_SHA256 = /^[A-Za-z0-9+/]{43}=$/;
+const SCAN_CONCURRENCY = 6;
 const BLOB_KEY = /^(?:.*\/)?([a-f0-9]{64})$/;
 const locked = error => status(error) === 403 || ['AccessDenied', 'InvalidRequest', 'ObjectLocked'].includes(error?.name);
 const fault = (code, message, retryable = false) => Object.assign(new Error(message), { code, retryable });
@@ -32,9 +36,14 @@ const bodyBuffer = async body => {
  * Removal is on unless `permanentDelete` is false. File uploads run on the
  * backend's own thread (`upload-worker.js`). ETags and
  * version IDs are observation tokens, never content checksums or stable
- * inodes. No implicit host IAM credentials. */
+ * inodes: a row's `rev` (the ETag) only says whether the object at a key is
+ * still the one a checksum was taken from. No implicit host IAM credentials.
+ * `knownChecksums(key, { size, mtime, rev })`, set by the owner of the index,
+ * answers `{ checksums, mimeType }` for a revision it has already indexed. */
 export default class S3Backend extends StorageBackend {
-    #client; #bucket; #prefix; #timer; #polling; #rows = new Map(); #hashes = new Map(); #writeCheck; #checksumCheck;
+    #client; #bucket; #prefix; #timer; #polling; #rows = new Map(); #hashes = new Map(); #reading = new Map(); #writeCheck; #checksumCheck;
+    #checksumMode = true;
+    knownChecksums = null;
     #clientConfig = null; #worker = null; #jobs = new Map(); #jobSeq = 0;
     constructor(name, config = {}) {
         super(name, config);
@@ -191,16 +200,40 @@ export default class S3Backend extends StorageBackend {
         return outcome;
     }
     #row(key, result) {
+        const modified = result.LastModified?.getTime();
         return { backend: this.name, key, size: Number(result.ContentLength ?? result.Size ?? 0),
-            modified: result.LastModified?.getTime() ?? null, mimeType: result.ContentType || 'application/octet-stream',
-            id: JSON.stringify([result.ETag || null, result.VersionId || null]), etag: result.ETag, versionId: result.VersionId,
+            // Whole seconds: a listing may carry milliseconds, a HEAD never does.
+            modified: modified == null ? null : Math.floor(modified / 1000) * 1000,
+            mimeType: result.ContentType || 'application/octet-stream',
+            id: JSON.stringify([result.ETag || null, result.VersionId || null]), rev: result.ETag || null, versionId: result.VersionId,
             // Recorded by this driver on an upload the endpoint checked (its
             // SHA-256 or Content-MD5); absent on objects written by anything else.
-            sha256: SHA256.test(result.Metadata?.sha256 || '') ? result.Metadata.sha256 : null };
+            // It is user metadata: it says what was uploaded then, and another
+            // tool can carry it onto other bytes.
+            sha256: SHA256.test(result.Metadata?.sha256 || '') ? result.Metadata.sha256 : null,
+            // The endpoint's own SHA-256 of the whole object as it is now. Only
+            // a HEAD that asks for it reports one, and only for an upload that
+            // sent one.
+            native: result.ChecksumType !== 'COMPOSITE' && NATIVE_SHA256.test(result.ChecksumSHA256 || '')
+                ? Buffer.from(result.ChecksumSHA256, 'base64').toString('hex') : null };
     }
     async stat(key) {
         try { return this.#row(key, await this.#send(HeadObjectCommand, { Key: this.#key(key) })); }
         catch (error) { if (missing(error)) return null; throw error; }
+    }
+    /** `stat()` that also asks for the endpoint's own checksum of the object.
+     * An endpoint that refuses the request header is asked without it from
+     * then on. */
+    async #statChecked(key) {
+        if (!this.#checksumMode) return this.stat(key);
+        try { return this.#row(key, await this.#send(HeadObjectCommand, { Key: this.#key(key), ChecksumMode: 'ENABLED' })); }
+        catch (error) {
+            if (missing(error)) return null;
+            // The plain request decides whether the object can be read at all.
+            const row = await this.stat(key);
+            if ([400, 501].includes(status(error))) this.#checksumMode = false;
+            return row;
+        }
     }
     async get(key, { stream = false, ifMatch, versionId } = {}) {
         try {
@@ -336,38 +369,77 @@ export default class S3Backend extends StorageBackend {
         }
         return { dirs: [...dirs], files };
     }
-    async scan({ algorithms = ['sha256'], onFile } = {}) {
+    /** A listed object with its checksums, from the cheapest source that
+     * vouches for the revision at the key (ETag and size): this process's
+     * memo, the caller's index, the endpoint's own SHA-256, and only then the
+     * bytes. Scans that overlap share one read of an object. */
+    async #describe(listed, algorithms, known) {
+        const has = sums => Boolean(sums) && algorithms.every(a => sums[a]);
+        let row = null;
+        if (listed.rev) {
+            const memo = this.#hashes.get(listed.key);
+            const vouched = (memo?.rev === listed.rev && memo.size === listed.size && has(memo.checksums) ? memo : null)
+                || known?.(listed.key, { size: listed.size, mtime: listed.modified, rev: listed.rev });
+            if (has(vouched?.checksums)) row = { ...listed, mimeType: vouched.mimeType || listed.mimeType, checksums: vouched.checksums };
+        }
+        if (!row) {
+            const token = JSON.stringify([listed.key, listed.rev, listed.size, algorithms]);
+            let reading = this.#reading.get(token);
+            if (!reading) {
+                reading = this.#read(listed.key, algorithms).finally(() => this.#reading.delete(token));
+                this.#reading.set(token, reading);
+            }
+            row = await reading;
+        }
+        this.#hashes.set(row.key, row);
+        return row;
+    }
+    /** One object's row as the endpoint has it now: a HEAD, the first bytes
+     * when the content type is not recorded, and the whole object only when
+     * the endpoint has no SHA-256 of its own for it or another algorithm is
+     * wanted. */
+    async #read(key, algorithms) {
+        const head = await this.#statChecked(key);
+        if (!head) throw fault('SOURCE_CHANGED', 'S3 object disappeared during scan');
+        const untyped = !head.mimeType || head.mimeType === 'application/octet-stream';
+        if (head.native && algorithms.every(a => a === 'sha256')) {
+            const first = untyped && head.size ? await this.getRange(key, { start: 0, end: Math.min(head.size, 4096) - 1 }) : null;
+            return { ...head, checksums: { sha256: head.native }, mimeType: untyped ? await detectMimeFromHead(first && await bodyBuffer(first), key) : head.mimeType };
+        }
+        const stream = await this.get(key, { stream: true, ifMatch: head.rev, versionId: head.versionId });
+        if (!stream) throw fault('SOURCE_CHANGED', 'S3 object disappeared during scan');
+        const heads = []; let remaining = 4096;
+        const checksums = await checksumStream((async function* () {
+            for await (const chunk of stream) {
+                if (remaining) { const first = Buffer.from(chunk).subarray(0, remaining); heads.push(first); remaining -= first.length; }
+                yield chunk;
+            }
+        })(), algorithms);
+        const after = await this.stat(key);
+        if (!after || after.id !== head.id || after.size !== head.size || after.modified !== head.modified) throw fault('SOURCE_CHANGED', 'S3 object changed during scan');
+        return { ...head, checksums, mimeType: untyped ? await detectMimeFromHead(Buffer.concat(heads), key) : head.mimeType };
+    }
+    /** List the prefix and return every object with its checksums. An object
+     * whose revision is already known costs nothing beyond the listing. */
+    async scan({ algorithms = ['sha256'], knownChecksums = this.knownChecksums, onFile } = {}) {
         const files = [], errors = { root: null, dirs: [], files: [] };
         this.emit('scan:start', { backend: this.name });
+        const describe = listed => this.#describe(listed, algorithms, knownChecksums).catch(error => {
+            errors.files.push({ key: listed.key, code: error.code || error.name });
+            return { ...listed, checksums: null };
+        });
         try {
+            let batch = [];
+            const flush = async () => {
+                const rows = await Promise.all(batch.map(describe));
+                batch = [];
+                for (const row of rows) { files.push(row); if (onFile) await onFile(row); }
+            };
             for await (const listed of this.list()) {
-                let row = { ...listed, checksums: null };
-                try {
-                    const before = await this.stat(listed.key);
-                    if (!before) throw fault('SOURCE_CHANGED', 'S3 object disappeared during scan');
-                    const cached = this.#hashes.get(before.key);
-                    let checksums = cached?.id === before.id && cached.size === before.size && cached.modified === before.modified && algorithms.every(a => cached.checksums[a]) ? cached.checksums : null;
-                    let mimeType = checksums ? cached.mimeType : before.mimeType;
-                    if (!checksums) {
-                        const stream = await this.get(before.key, { stream: true, ifMatch: before.etag, versionId: before.versionId });
-                        if (!stream) throw fault('SOURCE_CHANGED', 'S3 object disappeared during scan');
-                        const heads = []; let remaining = 4096;
-                        checksums = await checksumStream((async function* () {
-                            for await (const chunk of stream) {
-                                if (remaining) { const head = Buffer.from(chunk).subarray(0, remaining); heads.push(head); remaining -= head.length; }
-                                yield chunk;
-                            }
-                        })(), algorithms);
-                        if (!mimeType || mimeType === 'application/octet-stream') mimeType = await detectMimeFromHead(Buffer.concat(heads), before.key);
-                        const after = await this.stat(before.key);
-                        if (!after || after.id !== before.id || after.size !== before.size || after.modified !== before.modified) throw fault('SOURCE_CHANGED', 'S3 object changed during scan');
-                    }
-                    row = { ...before, checksums, mimeType };
-                    this.#hashes.set(row.key, row);
-                } catch (error) { errors.files.push({ key: listed.key, code: error.code || error.name }); }
-                files.push(row);
-                if (onFile) await onFile(row);
+                batch.push(listed);
+                if (batch.length === SCAN_CONCURRENCY) await flush();
             }
+            await flush();
         } catch (error) { errors.root = error.code || error.name || 'unreachable'; }
         const complete = !errors.root && !errors.files.length;
         if (complete) {
@@ -385,7 +457,7 @@ export default class S3Backend extends StorageBackend {
             const next = new Map(snapshot.files.map(row => [row.key, row]));
             for (const [key, row] of next) {
                 const previous = this.#rows.get(key);
-                if (!previous || previous.id !== row.id || previous.modified !== row.modified) this.emit(previous ? 'file:change' : 'file:add', { ...row, stats: { size: row.size, mtime: row.modified } });
+                if (!previous || previous.rev !== row.rev || previous.size !== row.size || previous.modified !== row.modified) this.emit(previous ? 'file:change' : 'file:add', { ...row, stats: { size: row.size, mtime: row.modified } });
             }
             for (const key of this.#rows.keys()) if (!next.has(key)) this.emit('file:unlink', { backend: this.name, key });
             this.#rows = next;

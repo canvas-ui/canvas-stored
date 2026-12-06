@@ -183,6 +183,7 @@ export default class Stored extends EventEmitter2 {
         if (!meta) throw new Error('Replica content is not indexed');
         const location = this.#buildLocation(backendName, key, true, {
             size: stat.size, mtime: stat.modified,
+            ...(stat.rev != null ? { rev: stat.rev } : {}),
             ...(stat.ino != null ? { ino: stat.ino, dev: stat.dev } : {}),
         });
         const saved = this.#index.put(id, { ...meta, locations: this.#mergeLocations(meta, [location]) }, { origin });
@@ -237,6 +238,8 @@ export default class Stored extends EventEmitter2 {
 
         backend.isDirectoryProtected = key => this.#replicas.owners().some(owner => owner.replicas.some(r =>
             r.kind === 'directory' && r.backend === name && (r.key === key || r.key.startsWith(`${key}/`))));
+        // A driver that polls on its own asks the index before it reads an object.
+        backend.knownChecksums = (key, stat) => this.#knownIfUnchanged(name, key, stat);
         if (config.watch) backend.watch().catch(error => {
             debug('Backend %s watcher startup failed: %s', name, error.message);
             this.emit('backend:state', { backend: name, watching: false, error: error.message });
@@ -621,6 +624,7 @@ export default class Stored extends EventEmitter2 {
                     mimeType,
                     size,
                     modified: placed?.modified,
+                    rev: placed?.rev,
                     dev: placed?.dev,
                     ino: placed?.ino,
                     ...(options.origin ? { origin: options.origin } : {}),
@@ -1514,16 +1518,21 @@ export default class Stored extends EventEmitter2 {
                 // Avoid LMDB/index/change-feed churn on warm scans. Still emit
                 // the row to consumers: their document index may need repair.
                 if (!previous && match && match.synced === true && match.size === file.size && match.mtime === file.modified
+                    && (file.rev == null || match.rev === file.rev)
                     && (file.ino == null || (match.ino === file.ino && match.dev === file.dev))
                     && existing.size === file.size && existing.mimeType === file.mimeType) return;
                 if (match) {
                     match.size = file.size;
                     match.mtime = file.modified;
+                    if (file.rev != null) match.rev = file.rev;
                     if (file.ino != null) { match.ino = file.ino; match.dev = file.dev; }
                 } else {
                     locations.push(this.#buildLocation(file.backend, file.key, true, {
                         size: file.size,
                         mtime: file.modified,
+                        // Revision token of a remote object (an S3 ETag): the
+                        // next scan reuses these checksums while it is unchanged.
+                        ...(file.rev != null ? { rev: file.rev } : {}),
                         // Inode identity — enables rename matching (same
                         // (dev,ino) at a new path is a move, not delete+add).
                         ...(file.ino != null ? { ino: file.ino, dev: file.dev } : {}),
@@ -2420,11 +2429,15 @@ export default class Stored extends EventEmitter2 {
     }
 
     // Skip-hash predicate for scan: returns the cached descriptor when a file's
-    // size+mtime match an existing indexed location, else null.
+    // size+mtime match an existing indexed location, else null. A backend that
+    // names the revision at a key (`stat.rev`, an S3 ETag) is matched on that
+    // instead of the time: the same bytes written again are still known, and
+    // other bytes are not, whatever the clock says.
     #knownIfUnchanged(backendName, key, stat) {
         const meta = this.#index.get(`${backendName}:${key}`);
         const loc = meta?.locations?.find(l => l.backend === backendName && l.key === key);
-        if (!loc || loc.size !== stat.size || loc.mtime !== stat.mtime) return null;
+        if (!loc || loc.size !== stat.size) return null;
+        if (stat.rev != null ? loc.rev !== stat.rev : loc.mtime !== stat.mtime) return null;
         return { checksums: meta.checksums, mimeType: meta.mimeType };
     }
 
@@ -2583,6 +2596,7 @@ export default class Stored extends EventEmitter2 {
         const location = this.#buildLocation(data.backend, data.key, true, {
             ...(data.size != null ? { size: data.size } : {}),
             ...(data.modified != null ? { mtime: data.modified } : {}),
+            ...(data.rev != null ? { rev: data.rev } : {}),
             ...(data.ino != null ? { ino: data.ino, dev: data.dev } : {}),
         });
         // Refresh an already-indexed location in place (size/mtime/inode may

@@ -205,10 +205,16 @@ See [the physical replication contract](src/sync/REPLICAS.md) and
   capped at 5 GiB. Persist multipart IDs/parts and recover uncertain completion;
   clean abandoned parts without touching active work. Include retry behavior
   after a committed write whose response was lost.
-- [ ] **Bound S3 scan cost and probe debris.** Initial scans download content;
-  poll scans enumerate and HEAD objects, and the checksum memo is process-local.
-  Add safe durable observation caching and an explicit rescan strategy for
-  missed changes. A crash during `.canvas-probe/` verification may leave a hidden
+- [ ] **Bound S3 scan cost and probe debris.** An object the endpoint has no
+  SHA-256 of its own for (uploaded by another tool without
+  `x-amz-checksum-sha256`, or by this driver to an endpoint that only checks
+  Content-MD5 and then attached to a new index) is downloaded once to hash it.
+  Recording the upload's MD5 beside `x-amz-meta-sha256` would let a scan accept
+  the recorded SHA-256 while the ETag is still that MD5. The replica executor
+  believes `x-amz-meta-sha256` as recorded when it inspects a destination, which
+  the same binding would tighten. A poll is one LIST per 1000 objects per
+  interval; there is no change feed. Add an explicit rescan that ignores the
+  indexed revision. A crash during `.canvas-probe/` verification may leave a hidden
   random probe; provide scoped lifecycle cleanup (including versions). Never
   sweep user prefixes to clean these up. A probe cleanup permission failure must
   remain visible and prevent writable connection admission.

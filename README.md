@@ -243,8 +243,8 @@ endpoint requires a new backend to preserve existing locations and pending plans
   parts always carry an MD5, because a multipart SHA-256 is not the file's.
   Either way the object's SHA-256 is recorded as user metadata
   (`x-amz-meta-sha256`). `stat()` returns it as `sha256`, and the replica executor accepts it as the verified content
-  identity, so an upload is not downloaded again to verify it. Objects written
-  by anything else carry no such metadata and are read back and hashed.
+  identity, so an upload is not downloaded again to verify it. A scan does
+  not read this metadata: another tool can carry it onto other bytes.
 - File uploads (`createFrom`) run on a worker thread owned by the backend
   (`src/backends/s3/upload-worker.js`), started on the first upload and stopped
   with the backend: hashing, request signing, TLS and the file stream stay off
@@ -264,10 +264,26 @@ endpoint requires a new backend to preserve existing locations and pending plans
   Lock a probe version cannot be removed before its retention ends; it is
   hidden behind a delete marker and the connection still verifies.
 - ETags are observation tokens, **never content checksums or rename identity**.
-  Initial scans download bytes to hash them; subsequent scans reuse only hashes
-  matching the current ETag/version/size/time. Polling lists the prefix and checks
-  metadata, so budget remote requests and downloads. Failed/incomplete scans
-  never infer deletions. Remote renames are not inferred as user move intents.
+  A scan row carries the ETag as `rev`, `Stored` records it on the index
+  location, and a later scan or poll reuses the indexed checksums of a key whose
+  ETag and size are unchanged, in the same process or after a restart
+  (`knownChecksums`, which `Stored` sets on every backend it adds). An unchanged
+  prefix therefore costs its listing and nothing else: one LIST per 1000
+  objects.
+- An object `Stored` placed itself is indexed with the ETag of its upload, so
+  the next scan already knows it. Any other new or changed object costs one
+  HEAD when the endpoint has its own SHA-256 of the whole object: the
+  `x-amz-checksum-sha256` of an upload that sent one (requested with
+  `x-amz-checksum-mode`, dropped for the life of the instance if the endpoint
+  answers 400 or 501 to that header). A multipart `x-amz-checksum-sha256` is a
+  checksum of part checksums and is not used. Without one the object is
+  downloaded once and hashed, six objects at a time, with the ETag held as a
+  precondition on the read. An object stored as `application/octet-stream` has
+  its first 4 KiB read to detect its type. Budget one full download of
+  whatever another tool uploaded without a SHA-256 checksum.
+- Failed/incomplete scans never infer deletions. A changed object that cannot
+  be read leaves the scan incomplete; an unchanged one is not requested at all.
+  Remote renames are not inferred as user move intents.
 - Workspace `kind: "filing"` policies support automated copies with `error` or
   `rename` conflicts. The existing durable replica executor verifies each exact
   destination before releasing staging. Full mirrors, overwrite and automated
