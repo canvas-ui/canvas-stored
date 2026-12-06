@@ -29,3 +29,26 @@ for (const [label, snapshot] of [
         assert.equal(stored.index.get('home:Architecture/Kitchen/plan.txt').id, before.id);
     });
 }
+
+test('a watcher event that arrives after the store stopped is left for the next scan', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'canvas-late-event-'));
+    const home = path.join(root, 'home');
+    await fs.mkdir(home);
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const open = () => {
+        const stored = new Stored({ root: path.join(root, 'index') });
+        stored.addBackend('home', { driver: 'file', root: home, watch: false });
+        return stored;
+    };
+    let stored = open();
+    const backend = stored.getBackend('home');
+    await fs.writeFile(path.join(home, 'late.txt'), 'hashed while the store was stopping');
+    await stored.stop();
+    // The backend finished hashing only now: the index is closed.
+    assert.doesNotThrow(() => backend.emit('file:add', { backend: 'home', key: 'late.txt', checksums: { sha256: 'a'.repeat(64) }, size: 35, modified: Date.now() }));
+    stored = open();
+    t.after(() => stored.stop());
+    assert.equal(await stored.stat('home:late.txt'), null);
+    assert.equal((await stored.scan('home')).count, 1);
+    assert.notEqual(await stored.stat('home:late.txt'), null);
+});

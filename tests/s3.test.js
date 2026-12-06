@@ -258,18 +258,42 @@ test('S3 blob keys are unconditional, deduplicated by checksum, multipart when l
     assert.deepEqual([largeRow.size, largeRow.sha256], [64 * 1024 ** 2 + 5, largeSum]);
     assert.equal(client.calls.filter(c => c.op === 'UploadPartCommand').length, 2);
     assert.equal((await s3.stat(large)).sha256, largeSum);
-    // CAS mode: nothing is listed, a blob takes its sidecar with it.
+    // CAS mode: nothing is listed or scanned.
     client.add('scope/visible.txt', 'visible');
     assert.deepEqual((await s3.scan()).files, []);
     assert.equal(s3.listed(key), false);
     assert.deepEqual([s3.capabilities.blobs, s3.capabilities.paths, s3.capabilities.upload, s3.capabilities.canEnumerate], [true, false, false, false]);
-    assert.equal(await s3.writeSidecar(key, { schema: 'data/schema/file', data: { title: 'Blob' } }), true);
-    assert.equal(await s3.writeSidecar(key, { schema: 'changed' }), false);
-    assert.equal((await s3.readSidecar(key)).data.title, 'Blob');
     await s3.delete(key);
-    assert.equal(client.objects.has(`scope/${key}`) || client.objects.has(`scope/${key}.json`), false);
+    assert.equal(client.objects.has(`scope/${key}`), false);
     const paths = driver(new FakeS3()); t.after(() => paths.stop());
     assert.equal(paths.capabilities.blobs, false);
+});
+test('a content store keeps manifest files beside its blobs: replaced by name, listed, read and removed', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 's3-manifest-'));
+    const client = new FakeS3(), s3 = driver(client, { mode: 'cas' });
+    t.after(async () => { await s3.stop(); await fs.rm(root, { recursive: true, force: true }); });
+    const file = path.join(root, 'snapshot');
+    await fs.writeFile(file, 'first');
+    assert.deepEqual(await s3.putManifestFile('snapshot-20261206T101500Z.jsonl.gz', file), { name: 'snapshot-20261206T101500Z.jsonl.gz', size: 5 });
+    await fs.writeFile(file, 'restore script');
+    await s3.putManifestFile('restore.mjs', file, { contentType: 'text/javascript' });
+    await fs.writeFile(file, 'restore script, newer');
+    await s3.putManifestFile('restore.mjs', file, { contentType: 'text/javascript' });
+    assert.equal(client.objects.get('scope/manifest/restore.mjs').data.toString(), 'restore script, newer');
+    assert.equal(client.objects.get('scope/manifest/restore.mjs').ContentType, 'text/javascript');
+    client.add('scope/manifest/nested/other', 'not ours');
+    const listed = []; for await (const entry of s3.listManifestFiles()) listed.push([entry.name, entry.size]);
+    assert.deepEqual(listed, [['restore.mjs', 21], ['snapshot-20261206T101500Z.jsonl.gz', 5]]);
+    assert.equal((await s3.getManifestFile('snapshot-20261206T101500Z.jsonl.gz')).toString(), 'first');
+    await assert.rejects(s3.putManifestFile('../escape', file), { code: 'INVALID_KEY' });
+    assert.equal(await s3.deleteManifestFile('snapshot-20261206T101500Z.jsonl.gz'), true);
+    assert.equal(client.objects.has('scope/manifest/snapshot-20261206T101500Z.jsonl.gz'), false);
+    // The blobs of the store are still never listed, and a bucket of files and folders keeps no manifest.
+    assert.deepEqual((await s3.scan()).files, []);
+    const paths = driver(new FakeS3()); t.after(() => paths.stop());
+    await assert.rejects(paths.putManifestFile('restore.mjs', file), { code: 'INVALID_KEY' });
+    const none = []; for await (const entry of paths.listManifestFiles()) none.push(entry);
+    assert.deepEqual(none, []);
 });
 test('S3 endpoint that checks SHA-256: uploads send the checksum the caller already has and no MD5', async t => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 's3-sha-'));

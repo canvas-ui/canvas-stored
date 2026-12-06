@@ -2566,6 +2566,10 @@ export default class Stored extends EventEmitter2 {
     // wrote the bytes (writeObject) and feeds the resulting stat through the
     // very same path a watcher-observed change takes.
     #handleFileEvent(event, data, options = {}) {
+        // A watcher hashes a file before it reports it, so its event can
+        // arrive after the store was stopped and the index closed. The scan
+        // at the next start finds the file.
+        if (this.#closing && !options.force) return;
         const pathKey = `${data.backend}:${data.key}`;
         // Our own copy/move touching a watched root — the index was already
         // updated by the operation itself. Re-processing the echo would emit a

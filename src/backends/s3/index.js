@@ -9,8 +9,10 @@ import { PART, classify, uploadFile } from './upload.js';
 
 const MAX_PUT = 5 * 1024 ** 3;
 const PROBES = '.canvas-probe/';
-// `<blob key>.json` is the optional sidecar of a blob in `mode: 'cas'`.
-const SIDECAR = '.json';
+// What a content store (`mode: 'cas'`) keeps beside its blobs: the workspace
+// manifest that names them and what is needed to restore from it.
+const MANIFEST = 'manifest/';
+const MANIFEST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 // Base64 of 32 bytes. The checksum of a multipart upload is a checksum of part
 // checksums and ends in `-<parts>`.
@@ -299,31 +301,46 @@ export default class S3Backend extends StorageBackend {
         return this.#row(key, { ContentLength: size, LastModified: new Date(), ContentType,
             ETag: result.ETag, VersionId: result.VersionId, Metadata: { sha256: result.sha256 } });
     }
-    /** Write the JSON sidecar of a blob once; an existing one is kept. */
-    async writeSidecar(blobKey, document) {
-        if (!this.canWrite) throw fault('READ_ONLY', 'S3 backend is read-only');
-        const key = blobKey + SIDECAR;
-        if (await this.stat(key)) return false;
-        const Body = Buffer.from(JSON.stringify(document));
-        await this.#send(PutObjectCommand, { Key: this.#key(key), Body, ContentLength: Body.length, ContentType: 'application/json',
-            ContentMD5: createHash('md5').update(Body).digest('base64') });
-        return true;
+    #manifestKey(name) {
+        if (!this.#cas) throw fault('INVALID_KEY', 'Only a content store keeps manifest files');
+        if (!MANIFEST_NAME.test(name || '')) throw fault('INVALID_KEY', 'Invalid manifest file name');
+        return MANIFEST + name;
     }
-    async readSidecar(blobKey) {
-        const data = await this.get(blobKey + SIDECAR);
-        return data ? JSON.parse(data.toString()) : null;
+    /** Upload a local file as `manifest/<name>` of a content store, replacing
+     * one of the same name. Large files go up in parts. */
+    async putManifestFile(name, file, { contentType = 'application/octet-stream' } = {}) {
+        const Key = this.#key(this.#manifestKey(name));
+        if (!this.canWrite) throw fault('READ_ONLY', 'S3 backend is read-only');
+        const { size } = await fs.stat(file);
+        await this.#upload({ Key, file, size, ContentType: contentType, multipart: size > PART });
+        return { name, size };
+    }
+    /** The manifest files of a content store: `{ name, size, modified }`. */
+    async *listManifestFiles() {
+        if (!this.#cas) return;
+        for await (const row of this.#listed(MANIFEST)) {
+            const name = row.key.slice(MANIFEST.length);
+            if (MANIFEST_NAME.test(name)) yield { name, size: row.size, modified: row.modified };
+        }
+    }
+    async getManifestFile(name, options = {}) { return this.get(this.#manifestKey(name), options); }
+    async deleteManifestFile(name) {
+        if (!this.canDelete) throw fault('DELETE_DISABLED', 'Deletes are turned off for this S3 backend');
+        await this.#send(DeleteObjectCommand, { Key: this.#key(this.#manifestKey(name)) });
+        return true;
     }
     async delete(key) {
         if (!this.canDelete) throw fault('DELETE_DISABLED', 'Deletes are turned off for this S3 backend');
         await this.#send(DeleteObjectCommand, { Key: this.#key(key) });
-        // A blob takes its sidecar with it.
-        if (this.#cas && !key.endsWith(SIDECAR)) await this.#send(DeleteObjectCommand, { Key: this.#key(key + SIDECAR) }).catch(() => {});
         this.#hashes.delete(key);
         return true;
     }
     async *list({ prefix = '' } = {}) {
         if (this.#cas) return;
         if (prefix && !this.#safe(prefix.replace(/\/$/, ''))) throw fault('INVALID_KEY', 'Invalid list prefix');
+        yield* this.#listed(prefix);
+    }
+    async *#listed(prefix) {
         let token;
         const seen = new Set();
         do {
@@ -343,7 +360,7 @@ export default class S3Backend extends StorageBackend {
         } while (true);
     }
     /** What the prefix holds in the bucket: every current object under it, in
-     * both modes, including sidecars and keys this driver would not index. One
+     * both modes, including manifest files and keys this driver would not index. One
      * LIST request per 1000 objects; `onProgress` gets the running totals after
      * each page. Noncurrent versions and unfinished multipart uploads are
      * billed by the provider but appear in no object listing. */

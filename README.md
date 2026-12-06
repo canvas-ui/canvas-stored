@@ -230,7 +230,7 @@ endpoint requires a new backend to preserve existing locations and pending plans
   `upload` are false, `blobs` is true) and a scan never removes its index
   locations.
 - `usage({ onProgress })` returns `{ bytes, objects }` for every current object
-  under the prefix, in both modes (sidecars included), at one LIST request per
+  under the prefix, in both modes (manifest files included), at one LIST request per
   1000 objects. Noncurrent versions and unfinished multipart uploads are billed
   by the provider and are in no object listing, so they are not counted.
 - Each driver instance probes once whether the endpoint checks
@@ -252,9 +252,12 @@ endpoint requires a new backend to preserve existing locations and pending plans
   replica executor six at a time, without the storage mutation lock, so other
   writes are not queued behind a transfer. A new object costs one HEAD and one
   PUT in both modes.
-- `writeSidecar(blobKey, document)` on a CAS backend stores `<blob key>.json`
-  once (an existing sidecar is kept), `readSidecar(blobKey)` returns it, and
-  deleting a blob deletes its sidecar.
+- A CAS backend keeps files beside its blobs under `<prefix>/manifest/`: the
+  manifest that says what each blob is called and where it is filed, and the
+  script that restores from it. `putManifestFile(name, file)` replaces a file
+  of that name, `listManifestFiles()`, `getManifestFile(name)` and
+  `deleteManifestFile(name)` do the rest. The owner of the index writes them;
+  the driver only stores them.
 - Before allowing writes, each new driver instance tests conditional creation
   on a random key under `<prefix>/.canvas-probe/`, checks the original bytes,
   and deletes its probe. The key needs ListBucket scoped to the prefix, GetObject
