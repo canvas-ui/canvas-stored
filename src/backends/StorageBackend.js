@@ -36,6 +36,8 @@ export default class StorageBackend extends EventEmitter {
             read: true, write: config.readOnly !== true, delete: config.readOnly !== true,
             canEnumerate: false, remote: config.remote === true,
             paths: false, mutableContainers: false, upload: false, blobs: false,
+            // Keeps what is removed from it restorable for a while.
+            trash: false,
         };
     }
     /** Whether a complete listing would report `key`. */

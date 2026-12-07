@@ -21,7 +21,13 @@ describe('GdriveBackend', () => {
         assert.strictEqual(backend.type, 'remote');
         assert.strictEqual(backend.remote, true);
         assert.strictEqual(backend.transport, 'gdrive');
-        assert.deepStrictEqual(backend.capabilities, { read: true, write: true, delete: true, canEnumerate: true, remote: true, paths: true, mutableContainers: true, upload: true, blobs: false });
+        assert.deepStrictEqual(backend.capabilities, { read: true, write: true, delete: true, canEnumerate: true, remote: true, paths: true, mutableContainers: true, upload: true, blobs: false, trash: true });
+        assert.strictEqual(backend.recoverable, true);
+        for (const config of [{ permanentDelete: true }, { readOnly: true }]) {
+            const other = new GdriveBackend('x', { driver: 'gdrive', ...CREDS, ...config, fetch: drive.fetch });
+            assert.strictEqual(other.capabilities.trash, false);
+            assert.strictEqual(other.recoverable, false);
+        }
     });
 
     test('verifyRoot() reports auth failures and missing roots with a reason', async () => {

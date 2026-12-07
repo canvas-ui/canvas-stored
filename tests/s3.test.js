@@ -505,3 +505,51 @@ test('forgetting a removed backend cancels work that targets it and owners stop 
     for (const put of [done, stuck]) assert.deepEqual((await stored.stat(put.id)).locations.map(l => l.backend), ['data']);
     assert.equal((await stored.get(stuck.id)).toString(), 'stuck');
 });
+
+test('S3 createBucket: a missing bucket is created by the first root check, in its region, and stays an error without the option', async t => {
+    const client = new FakeS3(); client.buckets = new Set();
+    const creates = fake => fake.calls.filter(c => c.op === 'CreateBucketCommand').map(c => c.input);
+    const plain = driver(client); t.after(() => plain.stop());
+    assert.deepEqual(await plain.verifyRoot().then(r => [r.ok, r.reason]), [false, 'NoSuchBucket']);
+    assert.deepEqual(creates(client), []);
+
+    const s3 = driver(client, { createBucket: true }); t.after(() => s3.stop());
+    assert.deepEqual(await s3.verifyRoot(), { ok: true, fsid: null });
+    assert.deepEqual([...client.buckets], ['test']);
+    // us-east-1 takes no location constraint; a bucket that exists is not created again.
+    assert.deepEqual(creates(client), [{ Bucket: 'test' }]);
+    assert.equal((await s3.verifyRoot()).ok, true);
+    assert.equal(creates(client).length, 1);
+    assert.equal((await plain.verifyRoot()).ok, true);
+
+    const eu = new S3Backend('s3:eu', { driver: 's3', bucket: 'eu-bucket', region: 'eu-central-1', client, createBucket: true }); t.after(() => eu.stop());
+    assert.equal((await eu.verifyRoot()).ok, true);
+    assert.deepEqual(creates(client).at(-1), { Bucket: 'eu-bucket', CreateBucketConfiguration: { LocationConstraint: 'eu-central-1' } });
+
+    // Only a missing bucket is a reason to create one.
+    client.listFailure = true;
+    const denied = new S3Backend('s3:denied', { driver: 's3', bucket: 'other', client, createBucket: true }); t.after(() => denied.stop());
+    client.buckets.add('other');
+    assert.deepEqual(await denied.verifyRoot().then(r => [r.ok, r.reason]), [false, 'AccessDenied']);
+    assert.equal(creates(client).length, 2);
+
+    // Created by someone else between the listing and the request: the bucket is there.
+    const raced = new FakeS3(); raced.buckets = new Set();
+    const send = raced.send.bind(raced);
+    raced.send = async command => {
+        if (command.constructor.name === 'CreateBucketCommand') raced.buckets.add(command.input.Bucket);
+        return send(command);
+    };
+    const second = driver(raced, { createBucket: true }); t.after(() => second.stop());
+    assert.equal((await second.verifyRoot()).ok, true);
+
+    // A name another account holds cannot be created.
+    const taken = new FakeS3(); taken.buckets = new Set();
+    const refuse = taken.send.bind(taken);
+    taken.send = async command => {
+        if (command.constructor.name === 'CreateBucketCommand') throw Object.assign(new Error('The requested bucket name is not available'), { name: 'BucketAlreadyExists', $metadata: { httpStatusCode: 409 } });
+        return refuse(command);
+    };
+    const foreign = driver(taken, { createBucket: true }); t.after(() => foreign.stop());
+    assert.deepEqual(await foreign.verifyRoot(), { ok: false, reason: 'BucketAlreadyExists', error: 'The requested bucket name is not available', fsid: null });
+});

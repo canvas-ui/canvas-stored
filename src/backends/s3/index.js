@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
-import { S3Client, ListObjectsV2Command, HeadObjectCommand, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, ListObjectsV2Command, HeadObjectCommand, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand, CreateBucketCommand } from '@aws-sdk/client-s3';
 import StorageBackend from '../StorageBackend.js';
 import { checksumBuffer, checksumStream } from '../../utils/checksum.js';
 import { detectMimeFromHead } from '../../utils/mime.js';
@@ -9,6 +9,10 @@ import { PART, classify, uploadFile } from './upload.js';
 
 const MAX_PUT = 5 * 1024 ** 3;
 const PROBES = '.canvas-probe/';
+// Where a path-mode backend keeps what it removed or replaced, as
+// `.canvas-trash/<id>/<the key it had>`, until the trash entry is restored or
+// dropped. Never listed, scanned or addressable as an object key.
+const TRASH = '.canvas-trash/';
 // What a content store (`mode: 'cas'`) keeps beside its blobs: the workspace
 // manifest that names them and what is needed to restore from it.
 const MANIFEST = 'manifest/';
@@ -107,17 +111,22 @@ export default class S3Backend extends StorageBackend {
     static getCapabilities(config = {}) {
         const cas = config.mode === 'cas', writable = config.readOnly !== true;
         return { ...super.getCapabilities(config), delete: writable && config.permanentDelete !== false,
-            canEnumerate: !cas, remote: true, paths: !cas, upload: !cas && writable, blobs: cas && writable };
+            canEnumerate: !cas, remote: true, paths: !cas, upload: !cas && writable, blobs: cas && writable,
+            trash: !cas && writable && config.permanentDelete !== false };
     }
     get #cas() { return this.config.mode === 'cas'; }
     /** A content store is never listed; a scan is no evidence about its keys. */
     listed() { return !this.#cas; }
+    /** Path mode keeps what it removes or replaces in its trash prefix, so a
+     * policy may remove and replace copies here. A content store has no
+     * second name for a blob to be moved to. */
+    get recoverable() { return !this.#cas; }
     get transport() { return 's3'; }
     get uploadConcurrency() { return 6; }
     get watching() { return Boolean(this.#timer); }
     #safe(key) { return ![...key].some(c => c < ' ' || c === '\\') && !key.split('/').some(s => !s || s === '.' || s === '..'); }
     #key(key) {
-        if (typeof key !== 'string' || !this.#safe(key) || key.startsWith(PROBES)) throw fault('INVALID_KEY', 'Invalid or reserved S3 object key');
+        if (typeof key !== 'string' || !this.#safe(key) || key.startsWith(PROBES) || key.startsWith(TRASH)) throw fault('INVALID_KEY', 'Invalid or reserved S3 object key');
         return this.#prefix + key;
     }
     nativeUrl(key) { return `s3://${this.#bucket}/${this.#key(key).split('/').map(encodeURIComponent).join('/')}`; }
@@ -125,12 +134,21 @@ export default class S3Backend extends StorageBackend {
         try { return await this.#client.send(new Command({ Bucket: this.#bucket, ...input })); }
         catch (error) { throw classify(error); }
     }
+    /** Whether the bucket answers. With `createBucket: true` in the config a
+     * bucket that does not exist is created here, in the configured region. */
     async verifyRoot() {
+        const unavailable = error => ({ ok: false, reason: error.name || error.code || 'unreachable', error: error.message, fsid: null });
         try {
             // Prefix-scoped permissions need not permit HeadBucket.
             await this.#send(ListObjectsV2Command, { Prefix: this.#prefix, MaxKeys: 1 });
             return { ok: true, fsid: null };
-        } catch (error) { return { ok: false, reason: error.name || error.code || 'unreachable', error: error.message, fsid: null }; }
+        } catch (error) {
+            if (this.config.createBucket !== true || !['NoSuchBucket', 'NotFoundBucket'].includes(error.name)) return unavailable(error);
+            const region = this.config.region || 'us-east-1';
+            // A bucket this account already owns was created since the listing.
+            return this.#send(CreateBucketCommand, region === 'us-east-1' ? {} : { CreateBucketConfiguration: { LocationConstraint: region } })
+                .then(() => ({ ok: true, fsid: null }), failed => (failed.name === 'BucketAlreadyOwnedByYou' ? { ok: true, fsid: null } : unavailable(failed)));
+        }
     }
     /** Some endpoints ignore conditional headers. Probe a unique private key;
      * never fall back to a racy HEAD followed by an unconditional user write. */
@@ -335,6 +353,84 @@ export default class S3Backend extends StorageBackend {
         this.#hashes.delete(key);
         return true;
     }
+    /** The SHA-256 of the object a row describes, when something vouches for
+     * it: the endpoint's own checksum, the index entry of this exact revision,
+     * or what this driver recorded with the upload. */
+    #vouched(key, row) {
+        return row.native || this.knownChecksums?.(key, row)?.checksums?.sha256 || row.sha256 || null;
+    }
+    /** Copy one object to another absolute key inside the bucket, on the
+     * endpoint: no bytes come through here. The copy only happens while the
+     * source is still the revision `rev`. */
+    async #copy(fromKey, toKey, rev) {
+        const CopySource = `${this.#bucket}/${fromKey}`.split('/').map(encodeURIComponent).join('/');
+        try { return (await this.#send(CopyObjectCommand, { Key: toKey, CopySource, ...(rev ? { CopySourceIfMatch: rev } : {}) })).CopyObjectResult || {}; }
+        catch (error) { throw classify(error); }
+    }
+    /** Give the object at `from` the key `to`: a copy on the endpoint, then
+     * the removal of the old key. `ifMatch` is the SHA-256 the caller expects
+     * there. An occupied `to`, or a `from` that holds something else, fails
+     * with `EEXIST` and changes nothing. */
+    async rename(from, to, { ifMatch } = {}) {
+        if (this.#cas) throw fault('INVALID_KEY', 'A content store names every object by its SHA-256');
+        if (!this.canWrite || !this.canDelete) throw fault('READ_ONLY', 'Renaming needs write and delete access to this S3 backend');
+        const source = this.#key(from), target = this.#key(to);
+        const row = await this.#statChecked(from);
+        if (!row) throw fault('NOT_FOUND', `S3 object not found: ${from}`);
+        const sha256 = this.#vouched(from, row);
+        const expected = ifMatch == null ? null : String(ifMatch).replace(/^W\//, '').replace(/^"|"$/g, '').toLowerCase();
+        if (expected && expected !== '*' && expected !== sha256) throw fault('PRECONDITION_FAILED', `S3 object changed: ${from}`);
+        if (await this.stat(to)) throw fault('TARGET_EXISTS', `S3 object exists: ${to}`);
+        if (row.size > MAX_PUT) throw fault('OBJECT_TOO_LARGE', 'S3 copies inside a bucket support objects up to 5 GiB');
+        const copied = await this.#copy(source, target, row.rev);
+        await this.#send(DeleteObjectCommand, { Key: source });
+        this.#hashes.delete(from); this.#hashes.delete(to);
+        // The copy answers with the new object's ETag and time; an endpoint
+        // that leaves them out is asked.
+        const placed = copied.ETag && copied.LastModified
+            ? this.#row(to, { ContentLength: row.size, ContentType: row.mimeType, ETag: copied.ETag, LastModified: new Date(copied.LastModified) })
+            : await this.stat(to);
+        return { ...placed, from, to, sha256 };
+    }
+    #trashPrefix(id) {
+        if (!/^[A-Za-z0-9-]{1,64}$/.test(String(id))) throw fault('INVALID_KEY', 'Invalid trash id');
+        return `${this.#prefix}${TRASH}${id}/`;
+    }
+    async #trashed(id) {
+        const Prefix = this.#trashPrefix(id);
+        const result = await this.#send(ListObjectsV2Command, { Prefix, EncodingType: 'url' });
+        return (result.Contents || []).map(item => (result.EncodingType === 'url' ? decodeURIComponent(item.Key) : item.Key)).filter(key => key.startsWith(Prefix));
+    }
+    /** Move the object at `key` into the trash prefix under `id`. Returns the
+     * checksum of what was moved, for the caller to compare with what it
+     * meant to remove. */
+    async trashFile(key, id) {
+        if (!this.recoverable) throw fault('INVALID_KEY', 'A content store keeps no trash');
+        if (!this.canDelete) throw fault('DELETE_DISABLED', 'Deletes are turned off for this S3 backend');
+        const source = this.#key(key);
+        const row = await this.#statChecked(key);
+        if (!row) throw Object.assign(new Error(`S3 object not found: ${key}`), { code: 'ENOENT' });
+        if (row.size > MAX_PUT) throw fault('OBJECT_TOO_LARGE', 'S3 copies inside a bucket support objects up to 5 GiB');
+        await this.#copy(source, `${this.#trashPrefix(id)}${key}`, row.rev);
+        await this.#send(DeleteObjectCommand, { Key: source });
+        this.#hashes.delete(key);
+        return { checksums: { sha256: this.#vouched(key, row) } };
+    }
+    async hasTrashedDirectory(id) { return (await this.#trashed(id)).length > 0; }
+    async dropTrashedDirectory(id) {
+        for (const Key of await this.#trashed(id)) await this.#send(DeleteObjectCommand, { Key });
+    }
+    /** Put a trashed object back at `key`. */
+    async restoreTrashedDirectory(id, key) {
+        const target = this.#key(key);
+        const [held] = await this.#trashed(id);
+        if (!held) return { ok: false, reason: 'not-found' };
+        if (await this.stat(key)) return { ok: false, reason: 'target-exists' };
+        await this.#copy(held, target);
+        await this.#send(DeleteObjectCommand, { Key: held });
+        this.#hashes.delete(key);
+        return { ok: true };
+    }
     async *list({ prefix = '' } = {}) {
         if (this.#cas) return;
         if (prefix && !this.#safe(prefix.replace(/\/$/, ''))) throw fault('INVALID_KEY', 'Invalid list prefix');
@@ -349,7 +445,7 @@ export default class S3Backend extends StorageBackend {
                 const absolute = result.EncodingType === 'url' ? decodeURIComponent(item.Key) : item.Key;
                 if (typeof absolute !== 'string' || !absolute.startsWith(this.#prefix)) throw fault('INVALID_LIST', 'S3 listing escaped the configured prefix');
                 const key = absolute.slice(this.#prefix.length);
-                if (!key || key.endsWith('/') || key.startsWith(PROBES)) continue;
+                if (!key || key.endsWith('/') || key.startsWith(PROBES) || key.startsWith(TRASH)) continue;
                 if (!this.#safe(key)) throw fault('UNSUPPORTED_KEY', `S3 key cannot be represented safely: ${key}`);
                 yield this.#row(key, item);
             }

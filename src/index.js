@@ -10,6 +10,7 @@ import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import Debug from 'debug';
 import Cache from './cache/index.js';
+import { blobKey } from './cache/references.js';
 import BackendManager from './backends/BackendManager.js';
 export { getBackendCapabilities } from './backends/BackendManager.js';
 import Index from './index/index.js';
@@ -138,7 +139,7 @@ export default class Stored extends EventEmitter2 {
 
         this.#extract = typeof config.extract === 'function' ? config.extract : null;
 
-        this.#cache = new Cache({ path: this.#paths.cache, algorithms: this.#config.checksums });
+        this.#cache = new Cache({ path: this.#paths.cache });
         this.#backends = new BackendManager();
         // The index's change log is re-emitted as `change` events (one per
         // entry, after the transaction that produced them committed).
@@ -950,14 +951,20 @@ export default class Stored extends EventEmitter2 {
             // driver re-evaluates the precondition at the other end (412 →
             // typed error, nothing is unlinked here).
             const retained = await this.#retain(backendName, destKey, current, options.trashItem ? 'version' : 'delete');
-            const trashed = options.trashItem || retained?.trashItem;
+            const trashed = options.trashItem || retained?.trashItem || this.#remoteTrashItem(backend, destKey, current, currentLoc);
             if (trashed && typeof backend.trashFile === 'function') {
                 this.#trash.quarantine(trashed);
                 const moved = await backend.trashFile(destKey, trashed.id);
+                const raced = moved.checksums.sha256 !== current.checksums?.sha256;
+                // An entry in a remote's own trash is indexed from what it
+                // records when it is put back, so it records the bytes the
+                // backend took, or none when the backend cannot name them.
+                if (raced && backend.type === 'remote') trashed.sha256 = moved.checksums.sha256 ?? null;
                 this.#trash.finish(trashed);
-                if (moved.checksums.sha256 !== current.checksums?.sha256) {
-                    // A filesystem writer won the race. The captured inode is
-                    // recoverable even if it is still open in that process.
+                if (raced) {
+                    // Another writer won the race. What was captured is
+                    // recoverable: a file even while that process still has
+                    // it open, an object from the backend's own trash.
                     await this.#trash.restore(backendName, trashed.id).catch(() => {});
                     return { ok: false, reason: 'source-changed', trashId: trashed.id };
                 }
@@ -972,10 +979,35 @@ export default class Stored extends EventEmitter2 {
         }
     }
 
-    async refreshObject(backendName, key, origin = null) {
+    /** The trash entry for an object about to be removed from a remote that
+     * keeps its own trash (`recoverable`): the backend holds the bytes, the
+     * entry records what they were and where they came from. Null without a
+     * retention window or a known checksum, and the removal is then final. */
+    #remoteTrashItem(backend, key, current, currentLoc) {
+        if (backend.type !== 'remote' || backend.recoverable !== true || typeof backend.trashFile !== 'function') return null;
+        const sha256 = current?.checksums?.sha256 ? String(current.checksums.sha256).toLowerCase() : null;
+        if (!sha256) return null;
+        return this.#trash.prepare(backend.name, key, {
+            retained: { sha256, size: currentLoc?.size ?? current.size ?? null, mimeType: current.mimeType ?? null },
+            mtime: currentLoc?.mtime ?? null,
+        });
+    }
+
+    /** Index the file at `backend:key` as it is now. A remote that reports
+     * the SHA-256 of its files is believed; `known` is the SHA-256 when the
+     * caller put those exact bytes there itself (a restore from a remote's
+     * own trash); otherwise the bytes are read. A local file is always read. */
+    async refreshObject(backendName, key, origin = null, known = null) {
         const backend = this.#backends.get(backendName);
         const before = await backend.stat(key);
         if (!before) return null;
+        if (backend.type === 'remote') {
+            const vouched = before.checksums?.sha256 || known;
+            const input = vouched ? null : await backend.get(key, { stream: true });
+            const checksums = vouched ? { sha256: vouched } : await checksumStream(Buffer.isBuffer(input) ? Readable.from([input]) : input);
+            this.#handleFileEvent('file:add', { ...before, backend: backendName, key, checksums, origin }, { force: true });
+            return this.#index.get(`${backendName}:${key}`);
+        }
         const input = await backend.get(key, { stream: true });
         const checksums = await checksumStream(Buffer.isBuffer(input) ? Readable.from([input]) : input);
         const after = await backend.stat(key);
@@ -999,17 +1031,31 @@ export default class Stored extends EventEmitter2 {
         if (!fromKey || !this.#isSafeKey(fromKey)) return { ok: false, reason: 'invalid-key', key: from };
         if (!toKey || !this.#isSafeKey(toKey)) return { ok: false, reason: 'invalid-key', key: to };
         if (fromKey === toKey) return { ok: false, reason: 'same-key', key: fromKey };
-        this.#replicas.assertIdleEndpoint(backendName, fromKey);
-        this.#replicas.assertIdleEndpoint(backendName, toKey);
+        const except = String(options.origin || '').startsWith('replica:') ? options.origin.slice(8) : null;
+        this.#replicas.assertIdleEndpoint(backendName, fromKey, { except });
+        this.#replicas.assertIdleEndpoint(backendName, toKey, { except });
 
         const current = this.#index.get(`${backendName}:${fromKey}`);
         const currentLoc = current?.locations?.find(l => l.backend === backendName && l.key === fromKey) || null;
         if (!current) return { ok: false, reason: 'not-found', key: fromKey };
         const failed = this.#checkPrecondition(current, currentLoc, options);
         if (failed) return failed;
-        if (this.#index.get(`${backendName}:${toKey}`) || await backend.stat(toKey).catch(() => null)) {
-            return { ok: false, reason: 'target-exists', key: toKey };
+        if (this.#index.get(`${backendName}:${toKey}`)) return { ok: false, reason: 'target-exists', key: toKey };
+        const done = (state, row = null) => ({ ok: true, id: current.id, sha256: current.checksums?.sha256 ?? null,
+            from: fromKey, to: toKey, state, seq: this.#index.head(), ...(row ? { row } : {}) });
+        // A remote that renames on the service checks the source and the
+        // destination itself: one call, and its row is the object's new state.
+        if (backend.type === 'remote' && typeof backend.rename === 'function') {
+            const release = this.#holdKeys([`${backendName}:${fromKey}`, `${backendName}:${toKey}`]);
+            try {
+                const renamed = await this.#tryRemoteRename(backend, currentLoc, toKey, options);
+                if (!renamed.ok) return renamed;
+                const result = await this.#index.transaction(() =>
+                    this.#finalizeMove(current.id, currentLoc, renamed.location, { removeSourceBytes: false, origin: options.origin }));
+                return result.ok ? done(result.state, renamed.result) : result;
+            } finally { release(); }
         }
+        if (await backend.stat(toKey).catch(() => null)) return { ok: false, reason: 'target-exists', key: toKey };
 
         const move = this.#streamsRemote(backendName) ? this.#moveUnqueued : this.move;
         const result = await move(`${backendName}:${fromKey}`, {
@@ -1020,16 +1066,7 @@ export default class Stored extends EventEmitter2 {
             origin: options.origin,
             ifMatch: options.ifMatch,
         });
-        if (!result.ok) return result;
-        return {
-            ok: true,
-            id: current.id,
-            sha256: current.checksums?.sha256 ?? null,
-            from: fromKey,
-            to: toKey,
-            state: result.state,
-            seq: this.#index.head(),
-        };
+        return result.ok ? done(result.state) : result;
     }
 
     /** One filesystem rename, then an atomic re-key of indexed locations.
@@ -1344,8 +1381,9 @@ export default class Stored extends EventEmitter2 {
         if (!plan.ok) return plan;
 
         const { meta, sourceLocation, sourceBackend, targets, destKey } = plan;
-        this.#replicas.assertIdleEndpoint(sourceLocation.backend, sourceLocation.key);
-        for (const target of targets) this.#replicas.assertIdleEndpoint(target.name, target.key || destKey);
+        const except = String(options.origin || '').startsWith('replica:') ? options.origin.slice(8) : null;
+        this.#replicas.assertIdleEndpoint(sourceLocation.backend, sourceLocation.key, { except });
+        for (const target of targets) this.#replicas.assertIdleEndpoint(target.name, target.key || destKey, { except });
         if (!targets.length) {
             return { ok: true, id: meta.id, state: 'complete', unchanged: true, locations: await this.locations(meta.id) };
         }
@@ -1556,7 +1594,6 @@ export default class Stored extends EventEmitter2 {
             checkCancelled();
 
             const result = await backend.scan({
-                algorithms: this.#config.checksums,
                 knownChecksums: (k, st) =>
                     this.#knownIfUnchanged(backend.name, k, st) || this.#knownByInode(inodeMap, k, st),
                 ...backendOptions,
@@ -1922,6 +1959,7 @@ export default class Stored extends EventEmitter2 {
             const location = this.#buildLocation(backend.name, targetKey, true, {
                 size: r?.size ?? sourceLocation.size,
                 ...((r?.modified ?? sourceLocation.mtime) != null ? { mtime: r?.modified ?? sourceLocation.mtime } : {}),
+                ...(r?.rev != null ? { rev: r.rev } : {}),
                 ...(sourceLocation.ino != null ? { ino: sourceLocation.ino, dev: sourceLocation.dev } : {}),
             });
             return { ok: true, location, result: r };
@@ -2441,6 +2479,19 @@ export default class Stored extends EventEmitter2 {
         return { checksums: meta.checksums, mimeType: meta.mimeType };
     }
 
+    /**
+     * The SHA-256 recorded for `backend:key` while the file there is still
+     * the one that was hashed: same size, time and, where the backend reports
+     * them, inode and device. Null otherwise, and the caller reads the bytes.
+     */
+    recordedChecksum(backendName, key, stat) {
+        const meta = this.#index.get(`${backendName}:${key}`);
+        const loc = meta?.locations?.find(l => l.backend === backendName && l.key === key);
+        if (!loc || loc.synced === false || loc.size !== stat.size || loc.mtime !== stat.modified) return null;
+        if (stat.ino != null && (loc.ino !== stat.ino || loc.dev !== stat.dev)) return null;
+        return meta.checksums?.sha256 || null;
+    }
+
     // One-shot snapshot of a backend's indexed locations keyed by inode
     // identity, built per scan (the index is LMDB — a per-file reverse lookup
     // would be O(N²)).
@@ -2474,10 +2525,7 @@ export default class Stored extends EventEmitter2 {
         return { checksums: prior.checksums, mimeType: prior.mimeType };
     }
 
-    #generateKey(checksums) {
-        const hash = checksums[this.#config.primaryChecksum];
-        return `${hash.slice(0, 2)}/${hash.slice(2, 4)}/${hash}`;
-    }
+    #generateKey(checksums) { return blobKey(checksums[this.#config.primaryChecksum]); }
 
     #buildLocation(backendName, key, synced, extra = {}) {
         const backend = this.#backends.get(backendName);

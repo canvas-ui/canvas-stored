@@ -3,6 +3,7 @@ import { createReadStream, promises as fsp } from 'fs';
 import Debug from 'debug';
 import StorageBackend from '../StorageBackend.js';
 import { checksumStream } from '../../utils/checksum.js';
+import { detectMimeFromHead } from '../../utils/mime.js';
 
 const debug = Debug('stored:backend:gdrive');
 
@@ -32,6 +33,15 @@ const debug = Debug('stored:backend:gdrive');
  * `watch()` polls `changes.list` with a page token (true incremental sync;
  * renames/moves surface as unlink+add sharing `ino` = fileId, which stored's
  * rename window collapses into an in-place URL rewrite).
+ *
+ * Mirror target: unless `permanentDelete` is set the backend is `recoverable`.
+ * `rename()` gives a file a new key on Drive itself, `trashFile()` moves one
+ * into Drive's own trash marked with the trash entry id it was removed under
+ * (the `canvasTrashId` app property), and the entry is found again by that
+ * mark to be restored or deleted for good. Drive has no conditional update,
+ * so the checksum and the destination name are checked right before each
+ * request, and a rename whose answer shows other bytes is taken back. Drive
+ * empties its trash after 30 days.
  */
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -39,7 +49,7 @@ const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const NATIVE_PREFIX = 'application/vnd.google-apps.';
-const FILE_FIELDS = 'id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,sha1Checksum,sha256Checksum,parents,trashed';
+const FILE_FIELDS = 'id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,sha1Checksum,sha256Checksum,parents,trashed,appProperties';
 const PAGE_SIZE = 1000;
 // Resumable-upload chunk: Drive requires non-final chunks to be a multiple of
 // 256 KiB; 8 MiB keeps request count low without holding much in RAM.
@@ -49,10 +59,16 @@ const DEFAULT_POLL_INTERVAL = 60_000;
 // and must not enumerate a large Drive twice.
 const WALK_CACHE_MS = 30_000;
 const DEV = 'gdrive';
+// The app property a file in Drive's trash carries when this driver put it
+// there for a trash entry: the id of that entry.
+const TRASH_MARK = 'canvasTrashId';
+const TRASH_ID = /^[A-Za-z0-9-]{1,64}$/;
 const API_HASH_FIELDS = { sha256: 'sha256Checksum', sha1: 'sha1Checksum', md5: 'md5Checksum' };
 const RETRY_DELAYS_MS = [500, 1500, 4000];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// An error a caller tells apart by its code.
+const fault = (code, message) => Object.assign(new Error(message), { code });
 const qEscape = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 const safeName = (name) => String(name).replace(/\//g, '∕');
 const splitKey = (key) => {
@@ -109,8 +125,13 @@ export default class GdriveBackend extends StorageBackend {
     }
 
     static getCapabilities(config = {}) {
-        return { ...super.getCapabilities(config), canEnumerate: true, remote: true, paths: true, mutableContainers: config.readOnly !== true, upload: config.readOnly !== true };
+        const writable = config.readOnly !== true;
+        return { ...super.getCapabilities(config), canEnumerate: true, remote: true, paths: true, mutableContainers: writable, upload: writable,
+            trash: writable && config.permanentDelete !== true };
     }
+    /** What this backend removes goes to Drive's trash and can be put back,
+     * so a policy may remove and replace copies here. */
+    get recoverable() { return this.capabilities.trash; }
     get remote() { return true; }
     get transport() { return DEV; }
     // Drive throttles writes per account well below what a bucket takes.
@@ -358,7 +379,7 @@ export default class GdriveBackend extends StorageBackend {
                 }
                 // Native Google documents have no bytes (and no checksums).
                 if (f.mimeType && f.mimeType.startsWith(NATIVE_PREFIX)) continue;
-                const row = this.#row(key, f);
+                const row = this.#row(key, await this.#unmarked(f));
                 files.set(key, row);
                 keyById.set(f.id, key);
             }
@@ -478,6 +499,97 @@ export default class GdriveBackend extends StorageBackend {
         return row;
     }
 
+    // Whether anything in a folder has this name already: a file, a folder
+    // or a native document. Asked of Drive, which may hold names the index
+    // and the change feed have not seen yet.
+    async #taken(parentId, name) {
+        const found = await this.#json('/files', { query: {
+            q: `'${qEscape(parentId)}' in parents and name = '${qEscape(name)}' and trashed = false`,
+            fields: 'files(id)', pageSize: 1,
+            supportsAllDrives: true, includeItemsFromAllDrives: true,
+        } });
+        return Boolean(found?.files?.length);
+    }
+
+    // The file at `key` as Drive has it at this moment, or null when it is
+    // gone or in the trash. The remembered row is left for the change feed.
+    async #current(key) {
+        const row = await this.#lookup(key);
+        if (!row) return null;
+        const res = await this.#call(this.#url(`/files/${encodeURIComponent(row.id)}`, { fields: FILE_FIELDS, supportsAllDrives: true }), {}, { allow404: true });
+        const f = res.status === 404 ? null : await res.json();
+        return f && !f.trashed ? f : null;
+    }
+
+    // A folder left the subtree: forget it and report the files it held.
+    #folderGone(prefix) {
+        const rows = [...this.#files.values()].filter((r) => r.key.startsWith(`${prefix}/`));
+        this.#dropSubtree(prefix);
+        this.#invalidateWalk();
+        for (const row of rows) this.emit('file:unlink', { backend: this.name, key: row.key, dev: DEV, ino: row.id });
+    }
+
+    // Find the first remembered folder on the way to `dirPath` that Drive has
+    // trashed or deleted since, and treat it as the change feed would.
+    async #forgetDeadFolder(dirPath) {
+        const parts = dirPath ? dirPath.split('/') : [];
+        for (let depth = 1; depth <= parts.length; depth += 1) {
+            const prefix = parts.slice(0, depth).join('/');
+            const id = this.#folderIdByPath.get(prefix);
+            if (!id) return;
+            const res = await this.#call(this.#url(`/files/${encodeURIComponent(id)}`, { fields: 'trashed', supportsAllDrives: true }), {}, { allow404: true });
+            if (res.status === 404 || (await res.json()).trashed) { this.#folderGone(prefix); return; }
+        }
+    }
+
+    // One files.update of the file `id`: `changes` is what it sets, `parent`
+    // the folder the file moves into out of the folders `parents`. Answers
+    // the file as Drive has it afterwards, or null when Drive has no such
+    // file or folder.
+    async #update(id, changes, { parent = null, parents = [] } = {}) {
+        const res = await this.#call(this.#url(`/files/${encodeURIComponent(id)}`, {
+            supportsAllDrives: true,
+            fields: FILE_FIELDS,
+            ...(parent && !parents.includes(parent) ? { addParents: parent, removeParents: parents.join(',') || undefined } : {}),
+        }), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(changes),
+        }, { allow404: true });
+        return res.status === 404 ? null : res.json();
+    }
+
+    // A listed file that carries a trash mark was taken out of Drive's trash
+    // by someone else. It is an ordinary file again and loses the mark, so
+    // that the trash entry it was removed under cannot claim it should it be
+    // trashed once more. Answers the file as it is afterwards.
+    async #unmarked(f) {
+        if (!f.appProperties?.[TRASH_MARK] || !this.canWrite) return f;
+        return (await this.#update(f.id, { appProperties: { [TRASH_MARK]: null } }).catch(() => null)) || f;
+    }
+
+    /**
+     * One files.update that leaves the file `f` (a Drive resource with `id`
+     * and `parents`) under the name and in the folder of `key`, creating
+     * missing folders; `changes` is what else the update sets. Returns the
+     * file as Drive has it afterwards, or null when Drive no longer has it.
+     *
+     * Drive reports a file inside a trashed folder as trashed. When the
+     * answer says so, the folder this driver remembered for `key` is in
+     * Drive's trash: it is forgotten the way the change feed would report it
+     * and the update runs once more, into a folder Drive lists.
+     */
+    async #place(f, key, changes = {}) {
+        const { dir, name } = splitKey(key);
+        const update = async (parents) => this.#update(f.id, { ...changes, name }, { parent: await this.#folderId(dir, { create: true }), parents });
+        let placed = await update(f.parents || []);
+        if (placed && !placed.trashed) return placed;
+        await this.#forgetDeadFolder(dir);
+        placed = await update(placed?.parents || f.parents || []);
+        if (placed?.trashed) throw new DriveError(`gdrive file is in the trash after placing ${key}`);
+        return placed;
+    }
+
     async #ensureChecksums(row, algorithms) {
         const have = row.checksums || {};
         if (algorithms.every((a) => have[a])) {
@@ -541,14 +653,7 @@ export default class GdriveBackend extends StorageBackend {
         const parentId = await this.#folderId(dir, { create: true });
         let existing = null;
         if (options.createOnly) {
-            // Query Drive, including folders and native documents: the local
-            // index and watcher may not have seen this name yet.
-            const found = await this.#json('/files', { query: {
-                q: `'${qEscape(parentId)}' in parents and name = '${qEscape(name)}' and trashed = false`,
-                fields: 'files(id)', pageSize: 1,
-                supportsAllDrives: true, includeItemsFromAllDrives: true,
-            } });
-            if (found?.files?.length) throw Object.assign(new Error(`File already exists: ${clean}`), { code: 'EEXIST' });
+            if (await this.#taken(parentId, name)) throw fault('EEXIST', `File already exists: ${clean}`);
             // Always POST. Drive permits duplicate names, so an external
             // concurrent creator may produce a sibling, but is never patched.
         } else existing = await this.#lookup(clean);
@@ -627,19 +732,30 @@ export default class GdriveBackend extends StorageBackend {
         return this.#putChunk(session, tail, offset, offset + tail.length, mimeType);
     }
 
-    // SyncQueue entry point: stream an already-written file (stored cache
-    // content) to Drive. Size is known, so the upload is announced up front.
-    async commit(key, srcPath) {
+    // Upload a finished local file. Its size is announced up front. Drive
+    // keeps the type an upload declares, so it is read from the file's first
+    // bytes and then from the key's extension.
+    async #putFile(key, srcPath, options = {}) {
         const { size } = await fsp.stat(srcPath);
-        return this.put(key, createReadStream(srcPath), { size });
+        const handle = await fsp.open(srcPath, 'r');
+        let head;
+        try {
+            const buffer = Buffer.alloc(4096);
+            const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+            head = buffer.subarray(0, bytesRead);
+        } finally { await handle.close(); }
+        return this.put(key, createReadStream(srcPath), { ...options, size, mimeType: await detectMimeFromHead(head, key) });
     }
+
+    // SyncQueue entry point: stream an already-written file (stored cache
+    // content) to Drive.
+    async commit(key, srcPath) { return this.#putFile(key, srcPath); }
 
     async createFrom(key, srcPath) {
         const clean = splitKey(key).key;
         const previous = this.#creates.get(clean) || Promise.resolve();
         const task = previous.catch(() => {}).then(async () => {
-            const { size } = await fsp.stat(srcPath);
-            await this.put(clean, createReadStream(srcPath), { size, createOnly: true });
+            await this.#putFile(clean, srcPath, { createOnly: true });
             return this.stat(clean);
         });
         this.#creates.set(clean, task);
@@ -673,6 +789,129 @@ export default class GdriveBackend extends StorageBackend {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ trashed: true }),
         }, { allow404: true });
+    }
+
+    // The SHA-256 of a file resource: the one Drive reports, or the one of
+    // its bytes when Drive reports none.
+    async #sha256(f) {
+        const sums = await this.#ensureChecksums({ id: f.id, checksums: this.#apiChecksums(f) }, ['sha256']).catch(() => null);
+        return sums?.sha256 ?? null;
+    }
+
+    /**
+     * Give the file at `from` the key `to` on Drive itself: one files.update
+     * with the new name, and the new parent folder when the folder changes.
+     * No bytes pass through here and the file keeps its id. `ifMatch` is the
+     * SHA-256 the caller expects at `from`. A missing `from` fails with
+     * `NOT_FOUND`, a `from` that holds other bytes with `PRECONDITION_FAILED`,
+     * an occupied `to` with `TARGET_EXISTS`, and the file stays where it was.
+     * Returns the row at the new key as the update answered it, with the
+     * file's SHA-256 as `sha256`.
+     *
+     * Drive cannot make the update conditional. The bytes and the destination
+     * are asked of Drive right before it, and its answer names the bytes the
+     * file holds afterwards: when those are not the ones that were checked,
+     * the file is put back and the rename fails as for changed bytes. What
+     * someone else did to the file in between stays the change feed's to
+     * report, at the key the file had.
+     */
+    async rename(from, to, { ifMatch } = {}) {
+        const source = splitKey(from).key;
+        const { dir, name, key: target } = splitKey(to);
+        if (!source || !target) throw new Error('gdrive rename: both keys are required');
+        const missing = () => fault('NOT_FOUND', `gdrive file not found: ${source}`);
+        const changed = () => fault('PRECONDITION_FAILED', `gdrive file changed: ${source}`);
+        const f = await this.#current(source);
+        if (!f) throw missing();
+        const sha256 = await this.#sha256(f);
+        const expected = ifMatch == null ? null : String(ifMatch).trim().replace(/^W\//, '').replace(/^"|"$/g, '').toLowerCase();
+        if (expected && expected !== '*' && expected !== sha256) throw changed();
+        const folder = await this.#folderId(dir, { create: false });
+        if (folder && await this.#taken(folder, name)) throw fault('TARGET_EXISTS', `gdrive file exists: ${target}`);
+        const placed = await this.#place(f, target);
+        this.#invalidateWalk();
+        if (!placed) throw missing();
+        const row = this.#row(target, placed);
+        if (row.checksums?.sha256 && row.checksums.sha256 !== sha256) {
+            await this.#update(f.id, { name: f.name }, { parent: f.parents?.[0], parents: placed.parents || [] });
+            throw changed();
+        }
+        this.#forget(source);
+        this.#remember(row);
+        debug(`MV ${source} -> ${target} (${row.id})`);
+        return { ...row, from: source, to: target, sha256 };
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Trash
+    // ─────────────────────────────────────────────────────────────────────────
+    //
+    // The methods below share their names with the file driver's, which also
+    // trashes folders through them. Here each acts on the one file a trash
+    // entry holds.
+
+    #trashId(id) {
+        if (!TRASH_ID.test(String(id))) throw new DriveError('gdrive: invalid trash id', { code: 'invalid-request' });
+        return String(id);
+    }
+
+    // The files in Drive's trash that carry the mark of trash entry `id`.
+    async #trashed(id) {
+        const found = await this.#json('/files', { query: {
+            q: `appProperties has { key='${TRASH_MARK}' and value='${this.#trashId(id)}' } and trashed = true`,
+            fields: `files(${FILE_FIELDS})`, pageSize: 10,
+            supportsAllDrives: true, includeItemsFromAllDrives: true,
+        } });
+        return (found?.files || []).sort((a, b) => a.id.localeCompare(b.id));
+    }
+
+    /**
+     * Move the file at `key` into Drive's trash, marked with the trash entry
+     * id `id` so that it is found again by that id alone. Returns the
+     * checksum of what was trashed, for the caller to compare with what it
+     * meant to remove.
+     */
+    async trashFile(key, id) {
+        if (!this.recoverable) throw new DriveError('gdrive backend keeps no trash: it is read-only or deletes permanently', { code: 'invalid-request' });
+        const mark = this.#trashId(id);
+        const row = await this.#lookup(key);
+        const f = row && await this.#update(row.id, { trashed: true, appProperties: { [TRASH_MARK]: mark } });
+        if (!f) throw fault('ENOENT', `gdrive file not found: ${key}`);
+        this.#forget(row.key);
+        this.#invalidateWalk();
+        debug(`TRASH ${row.key} (${row.id}) as ${mark}`);
+        return { checksums: { sha256: await this.#sha256(f) } };
+    }
+
+    async hasTrashedDirectory(id) { return (await this.#trashed(id)).length > 0; }
+
+    /** Delete what trash entry `id` holds, for good. */
+    async dropTrashedDirectory(id) {
+        for (const f of await this.#trashed(id)) {
+            await this.#call(this.#url(`/files/${encodeURIComponent(f.id)}`, { supportsAllDrives: true }), { method: 'DELETE' }, { allow404: true });
+            debug(`PURGE ${f.name} (${f.id}) of ${id}`);
+        }
+    }
+
+    /**
+     * Put the file of trash entry `id` back at `key`: out of the trash,
+     * without its mark, under the name and in the folder of `key`. The folder
+     * is created when it no longer exists.
+     */
+    async restoreTrashedDirectory(id, key) {
+        const { dir, name, key: target } = splitKey(key);
+        if (!target) throw new Error('gdrive restore: key is required');
+        const [held] = await this.#trashed(id);
+        if (!held) return { ok: false, reason: 'not-found' };
+        const folder = await this.#folderId(dir, { create: false });
+        if (folder && await this.#taken(folder, name)) return { ok: false, reason: 'target-exists' };
+        const placed = await this.#place(held, target, { trashed: false, appProperties: { [TRASH_MARK]: null } });
+        if (!placed) return { ok: false, reason: 'not-found' };
+        const row = this.#row(target, placed);
+        this.#remember(row);
+        this.#invalidateWalk();
+        debug(`RESTORE ${target} (${row.id}) from ${id}`);
+        return { ok: true };
     }
 
     async *list(options = {}) {
@@ -868,7 +1107,16 @@ export default class GdriveBackend extends StorageBackend {
                         includeRemoved: true,
                     },
                 });
+                // A file listed more than once in a page carries the same
+                // state each time, the one it had when Drive answered. It is
+                // applied once, at its last position.
+                const changes = new Map();
                 for (const change of res?.changes || []) {
+                    const subject = change.fileId || change;
+                    changes.delete(subject);
+                    changes.set(subject, change);
+                }
+                for (const change of changes.values()) {
                     try { await this.#applyChange(change); }
                     catch (err) { this.emit('error', err); }
                 }
@@ -894,11 +1142,7 @@ export default class GdriveBackend extends StorageBackend {
                 this.#invalidateWalk();
                 this.emit('file:unlink', { backend: this.name, key: oldKey, dev: DEV, ino: id });
             } else if (this.#folderPathById.has(id)) {
-                const prefix = this.#folderPathById.get(id);
-                const rows = [...this.#files.values()].filter((r) => r.key.startsWith(`${prefix}/`));
-                this.#dropSubtree(prefix);
-                this.#invalidateWalk();
-                for (const row of rows) this.emit('file:unlink', { backend: this.name, key: row.key, dev: DEV, ino: row.id });
+                this.#folderGone(this.#folderPathById.get(id));
             }
             return;
         }
@@ -912,10 +1156,7 @@ export default class GdriveBackend extends StorageBackend {
             this.#folderIdByPath.delete(oldPath);
             const newPath = await this.#keyFor(f);
             if (newPath === null) {
-                const rows = [...this.#files.values()].filter((r) => r.key.startsWith(`${oldPath}/`));
-                this.#dropSubtree(oldPath);
-                this.#invalidateWalk();
-                for (const row of rows) this.emit('file:unlink', { backend: this.name, key: row.key, dev: DEV, ino: row.id });
+                this.#folderGone(oldPath);
                 return;
             }
             this.#rememberFolder(oldPath, id); // restore for #moveSubtree's rekey pass
@@ -942,7 +1183,7 @@ export default class GdriveBackend extends StorageBackend {
         }
 
         const prev = oldKey === newKey ? this.#files.get(oldKey) : null;
-        const row = this.#row(newKey, f);
+        const row = this.#row(newKey, await this.#unmarked(f));
         row.checksums = await this.#ensureChecksums(row, this.#defaultAlgorithms).catch(() => row.checksums);
         if (oldKey && oldKey !== newKey) {
             this.#forget(oldKey);
@@ -952,8 +1193,11 @@ export default class GdriveBackend extends StorageBackend {
         this.#invalidateWalk();
 
         if (prev) {
-            const same = prev.modified === row.modified
-                && JSON.stringify(prev.checksums || null) === JSON.stringify(row.checksums || null);
+            // What this driver wrote, renamed or restored itself is remembered
+            // as Drive answered it and comes back here unchanged. The
+            // remembered row may carry more checksums than the feed keeps.
+            const same = prev.modified === row.modified && prev.size === row.size
+                && Object.entries(row.checksums || {}).every(([algo, sum]) => prev.checksums?.[algo] === sum);
             if (same) return;
             this.emit('file:change', this.#eventPayload(row));
             return;

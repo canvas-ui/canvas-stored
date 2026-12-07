@@ -88,31 +88,38 @@ See [the physical replication contract](src/sync/REPLICAS.md) and
   paths rather than modifying the server's backing directories through Samba
   or SSH. Using canvas-fuse is sufficient to express intent, but does not remove
   the unsupported-operation limits below.
-- Recoverable mirror policies currently require writable **file backends with
-  retention enabled**. Targets are asynchronous: a partial failure can leave
+- Recoverable mirror policies require retention and a backend that can put
+  back what it removes: a writable **file backend**, an **S3 bucket connected
+  as folders and files** that allows deletes, or a **Google Drive folder**
+  without `permanentDelete`. Targets are asynchronous: a partial failure can leave
   some destinations updated and others pending. Staging remains until all
   required exact destinations verify; this is not an atomic transaction across
   backends. Conflicts stop the affected operation rather than undoing another
   writer's changes.
-- **Google Drive is not a write-only driver.** It can read, enumerate/index
-  binary files and poll changes. Automated `kind: "filing"` policies can create
-  copies there, with `onConflict: "error"` or `"rename"`. Existing filing
-  copies survive unfiling. Changed content at the same key errors or creates a
-  new name according to that setting; it is not updated as a mirror.
-- Google Drive **mirror policies, automated overwrite/removal and proactive
-  empty-folder mirroring are rejected**. Uploads can create their needed parent
-  folders. Existing low-level/manual Drive operations are separate from the
-  new replica executor's recovery guarantees. Reading/indexing Drive changes
-  does not enable bidirectional policy mirroring.
+- **Google Drive supports reads, indexing of binary files, change polling,
+  filing policies and mirror policies.** A mirrored copy that changes its key
+  is renamed on Drive and keeps its file id; a replaced or retired copy goes to
+  Drive's own trash, marked with the trash entry id in the `canvasTrashId` app
+  property, and is listed, restored and dropped through the backend Trash.
+  Drive has no conditional update: the checksum and the destination name are
+  asked right before each request, and a rename whose answer shows other bytes
+  is taken back. Drive empties its trash after 30 days whatever the retention
+  window says, and finds a trashed file again only for the OAuth client that
+  trashed it. Empty folders are not mirrored, native Google documents are not
+  indexed. The mirror path has run against the in-process fake only.
 - Mirrored file edits and renames preserve the document ID. Legacy successor
   behavior for unmanaged files is unchanged. Notes-as-files and layer metadata
   remain explicitly deferred.
-- **S3-compatible backends now support reads, indexing, polling and create-only
-  filing policies.** Uploads use conditional creation, with an endpoint probe
-  before user writes. S3 mirror policies, overwrite, folder mutation and automated
-  retirement remain rejected. The same exact-target verification/release barrier
-  protects staged bytes. Real driver and workspace scenarios passed against
-  RustFS; this is not certification of every S3-compatible implementation.
+- **S3-compatible backends support reads, indexing, polling, filing policies
+  and, in path mode, mirror policies.** Uploads use conditional creation, with
+  an endpoint probe before user writes. A mirrored copy that changes its key is
+  copied inside the bucket and the source deleted; a replaced or retired copy
+  moves to `<prefix>/.canvas-trash/<id>/<key>` and is listed, restored and
+  dropped through the backend Trash. Empty folders are not mirrored (a prefix
+  is not a folder) and a CAS bucket takes copies only. The same exact-target
+  verification/release barrier protects staged bytes. The mirror path has run
+  against the in-process fake only; filing and scans also passed against
+  RustFS. Neither is certification of every S3-compatible implementation.
 
 ### Pilot qualification and recovery work
 
@@ -181,14 +188,22 @@ See [the physical replication contract](src/sync/REPLICAS.md) and
   lock and requires `flock` on the local state volume. Non-Linux PID-lease
   fallback and distributed/network-state locking are not pilot-qualified.
   Cluster/multi-writer execution remains outside scope.
-- [ ] **Bring Google Drive up to the replica recovery contract before enabling
-  mirrors.** Add conditional updates against recorded remote versions,
-  recoverable overwrite and retirement, durable remote-ID/path ownership,
-  folder-operation receipts and replay-safe conflict handling. Verify concurrent
-  external writers, duplicate names, expired credentials, partial uploads,
-  lost acknowledgements, trash/restore and remote rename/move propagation.
-  Existing driver/transport tests use fixtures or local mock endpoints; live
-  multi-backend Drive policy scenarios were not validated in this change.
+- [ ] **Qualify Google Drive mirrors against the real API.** The mirror path
+  (rename, trash, restore, drop) is tested against `tests/helpers/fake-drive.js`
+  only. It assumes that one `files.update` can untrash, rename, reparent and
+  clear an app property together, that a file inside a trashed folder reports
+  `trashed`, that `addParents` naming a deleted folder answers 404 and changes
+  nothing, and that a query on `appProperties` sees a mark right after it is
+  written. Verify those, then concurrent external writers, duplicate names
+  (a name created between the check and the update yields two files of one
+  name), expired credentials, partial uploads and shared drives, where
+  trashing needs organizer rights.
+- [ ] **Bound the retention window by Drive's own.** Drive empties its trash
+  after 30 days, so a trash entry on a Drive backend that is older answers
+  `not-found` on restore. List such entries as expired, or cap what the trash
+  reports for a Drive backend at 30 days.
+- [ ] **Mirror empty folders on Drive.** A policy creates the folders its files
+  need and leaves emptied ones behind after a move.
 - [ ] **Qualify each S3 provider and deployment.** Run the opt-in live suite
   against Amazon S3, MinIO, Garage and Ceph RGW, plus the pilot's RustFS version.
   Test path/virtual-host addressing, TLS, scoped IAM, temporary credentials,
@@ -196,11 +211,25 @@ See [the physical replication contract](src/sync/REPLICAS.md) and
   writers. The current compatibility probe refuses endpoints that ignore
   conditional creation; never replace it with HEAD followed by an unconditional
   write. Current live coverage is RustFS only.
-- [ ] **Add S3 recovery before mirror capabilities.** Implement version-aware,
-  conditional replacement and recoverable retirement, replay receipts and
-  retention/restore semantics across the selected providers. Prefixes are not
-  folders; define folder-intent projection separately. Keep mirrors and
-  automated overwrite/removal disabled until these guarantees are tested.
+- [ ] **Finish S3 mirror recovery.** Path-mode buckets are mirror targets
+  (rename by CopyObject with `CopySourceIfMatch`, removal and replacement
+  through `.canvas-trash/`). Still open:
+  - Run the mirror scenarios (place, rename, replace, retire, restore, drop,
+    retention sweep) against real endpoints. OVH, MinIO and RustFS may differ
+    in `CopySourceIfMatch`, in the fields of the CopyObject answer and in
+    ETags of copied multipart objects.
+  - A rename is a copy followed by a delete. A crash between the two leaves
+    both keys; the retry finds the bytes at the new key and retires the old
+    one through the trash, which leaves a trash entry nobody asked for.
+  - DeleteObject is unconditional: a writer that replaces the object between
+    the HEAD and the delete loses its version unless the bucket is versioned.
+    Use conditional deletes where the endpoint has them.
+  - Objects above 5 GiB cannot be copied in one request, so they cannot be
+    renamed or trashed (multipart copy, see the upload item below).
+  - Versioned and object-locked buckets: a trashed key leaves a delete marker
+    and noncurrent versions that the retention sweep does not remove.
+  - Prefixes are not folders; folder-intent projection is undefined.
+  - Resubmitting an unchanged plan costs two HEADs per copy on a bucket.
 - [ ] **Add resumable S3 multipart uploads.** Current streaming single PUTs are
   capped at 5 GiB. Persist multipart IDs/parts and recover uncertain completion;
   clean abandoned parts without touching active work. Include retry behavior
@@ -241,15 +270,38 @@ See [the physical replication contract](src/sync/REPLICAS.md) and
   outage. Report pinned/staged/retained space, expose actionable low-space
   status, and apply quotas/backpressure without evicting the last verified or
   recovery copy. General cache size/LRU policy remains in the backlog below.
-- [ ] **Measure and bound large-workspace reconciliation.** The current pass
-  gathers all documents/plans; physical mutations serialize through one Stored
-  executor. A slow backend transfer can delay unrelated work. Benchmark large
-  trees and slow targets, then introduce bounded scans and safe concurrency
-  without weakening endpoint ownership, ordering or the all-target barrier.
-- [ ] **Budget audit IO.** Completed replicas are fully read on initial audit
-  and at most once per 15 minutes per completed operation; placement and staging
-  release always verify bytes. Make background audit scheduling/bandwidth
-  configurable and measure remote read cost. Keep release verification strict.
+- [ ] **Replace cacache in the blob store and the staging cache.** Both stores
+  now free a key's bytes on delete through key lists kept beside the content
+  (`src/cache/references.js`), which works around cacache having no reverse
+  index. A blob store wants plain files at `<aa>/<bb>/<sha256>`, the layout of
+  a CAS bucket, where a delete is an unlink and there is no index to walk. The
+  staging cache wants one file per key, hard-linked when two keys share
+  content, so the filesystem counts the references. Either removes the lists,
+  the collection pass and the per-read rehash.
+- [ ] **Let propagated deletions use a remote's own trash.** `removeToTrash`
+  (a document deleted in the workspace, on a backend that accepts propagated
+  deletions) refuses every driver but `file` and `cacache`, because it keeps
+  the recovery copy in the local cache. A remote that reports `recoverable`
+  can take the same request through `trashFile`, without a download.
+- [ ] **Run policy placements side by side.** Copy-only transfers to remotes
+  run up to eight at once outside the storage lock. Policy placements (mirror
+  and filing plans with their phases) still run one at a time under it, so a
+  slow upload delays every other placement. Measured on a local disk: about
+  10 ms per small file, most of it index commits.
+- [ ] **Give the planner cheaper lookups.** canvas-server's policy planner
+  plans only the documents a policy can affect and those an event names, so a
+  pass no longer grows with the workspace. What it still pays per covered
+  document is this executor cloning the owner record and the whole latest
+  operation (about 0.1 ms each on a full pass). Add a latest-operation summary
+  without the plan, an ingress lookup by content id, and owners by backend and
+  key prefix (canvas-server `TODO.md`, "Storage policy planner at several
+  hundred thousand documents").
+- [ ] **Add a scheduled byte scrub.** `audit()` and the checks around placement
+  and release compare each copy's state (size, time, inode; a remote's index
+  row) with what was recorded and read bytes only when it differs. Bytes that
+  rot under an unchanged state are therefore not noticed. Add an explicit
+  scrub that reads copies on a schedule with a bandwidth budget, and report
+  what it finds as a changed replica.
 - [ ] **Complete operational visibility at scale.** Workspace status exposes
   at most 1,000 active operations and the Web view does not paginate them.
   Add complete pagination, per-policy/backend summaries, queue age/byte counts
@@ -641,8 +693,9 @@ three-way table with `deletes: propagate|keep`, `conflictMode: prompt|rename`,
 `prefixes`/`ignore`. As of 1.10.0, `SyncQueue` is a compatibility adapter over
 the durable `ReplicaService` for remote copy transfers; `canvas` targets stream
 directly (`putStream`). Hub-side file replication now uses that replica service.
-Google Drive destructive mirror support and NAS deployment qualification remain
-open as described above; they are not implied by the device mirror's completion.
+Live qualification of Google Drive and S3 mirrors and NAS deployment
+qualification remain open as described above; they are not implied by the
+device mirror's completion.
 Not needed: cluster mode, pub/sub, cron expressions, priorities
 
 ## S3 backend: open items
@@ -650,3 +703,5 @@ Not needed: cluster mode, pub/sub, cron expressions, priorities
 - A blob upload to a remote target is copied locally three times on its way (cache entry, operation staging, writeObject temp file). Hand the staged file to `createFrom` directly for `replica:` writes.
 - The scan hash cache is in memory: every process start with `scanOnStart` downloads the whole bucket again to hash it. Persist ETag/version to checksum pairs in the index.
 - Under Object Lock with default retention each write probe leaves one small locked version under `.canvas-probe/` until its retention ends. Remember a passed probe per backend instead of probing per process.
+- `createBucket` acts in `verifyRoot()` only. The replica executor uploads to a CAS backend without that check (`#transfer` skips `#inspect` for content stores), so a first upload to a missing bucket fails with `NoSuchBucket` and blocks until someone calls `verifyRoot()` and retries. canvas-server calls it when it registers the backend.
+- A transfer that failed to connect waits for its backoff (up to an hour) after the backend answers again. There is no call that makes the pending operations of one backend due at once.

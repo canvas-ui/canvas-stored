@@ -6,6 +6,8 @@ export class FakeS3 {
     objects = new Map(); calls = []; versioned = false; objectLock = false; versions = []; uploads = new Map(); ignoreConditional = false; checksums = false; listFailure = false; failKey = null; pageSize = 2; clock = 0; afterGet = null;
     // An endpoint that answers 400 to request headers it does not implement.
     refuseChecksumMode = false;
+    // The names of the buckets that exist. Null: every bucket does.
+    buckets = null;
     add(key, value) {
         const data = Buffer.from(value);
         this.objects.set(key, { data, ETag: `"${createHash('md5').update(data).digest('hex')}-2"`, LastModified: new Date(1700000000000 + ++this.clock), ContentType: 'text/plain' });
@@ -14,6 +16,12 @@ export class FakeS3 {
         const op = command.constructor.name, input = command.input;
         this.calls.push({ op, input });
         const { Key, Prefix = '' } = input;
+        if (op === 'CreateBucketCommand') {
+            if (this.buckets?.has(input.Bucket)) throw fail('BucketAlreadyOwnedByYou', 409);
+            (this.buckets ||= new Set()).add(input.Bucket);
+            return {};
+        }
+        if (this.buckets && !this.buckets.has(input.Bucket)) throw fail('NoSuchBucket', 404);
         if (this.failKey === Key && !Key?.includes('.canvas-probe')) throw fail('AccessDenied', 403);
         const row = this.objects.get(Key);
         if (op === 'ListObjectsV2Command') {
@@ -39,6 +47,15 @@ export class FakeS3 {
             const VersionId = `v${this.versions.length + 1}`;
             this.versions.push({ Key, VersionId, data });
             return { ETag: this.objects.get(Key).ETag, VersionId };
+        }
+        if (op === 'CopyObjectCommand') {
+            const sourceKey = decodeURIComponent(input.CopySource).split('/').slice(1).join('/');
+            const source = this.objects.get(sourceKey);
+            if (!source) throw fail('NoSuchKey', 404);
+            if (input.CopySourceIfMatch && input.CopySourceIfMatch !== source.ETag) throw fail('PreconditionFailed', 412);
+            const LastModified = new Date(1700000000000 + ++this.clock);
+            this.objects.set(Key, { ...source, LastModified });
+            return { CopyObjectResult: { ETag: source.ETag, LastModified } };
         }
         if (op === 'DeleteObjectCommand') {
             if (input.VersionId) {

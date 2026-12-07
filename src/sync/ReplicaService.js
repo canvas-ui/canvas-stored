@@ -21,6 +21,11 @@ const transient = error => error.retryable || ['ECONNRESET', 'ECONNREFUSED', 'ET
 const TRANSFERS = 8;
 // How long a remote backend that just answered counts as reachable.
 const ALIVE_MS = 10_000;
+// The SHA-256 (hex) a cache entry is addressed by, when it is keyed by one.
+const sha256Of = integrity => {
+    const digest = /(?:^|\s)sha256-([A-Za-z0-9+/=]+)/.exec(integrity || '');
+    return digest ? Buffer.from(digest[1], 'base64').toString('hex') : null;
+};
 const safeKey = key => typeof key === 'string' && key.length > 0 && !key.includes('\0')
     && !key.includes('\\') && !key.startsWith('/') && !/^[A-Za-z]:/.test(key)
     && key.split('/').every(part => part && part !== '.' && part !== '..');
@@ -51,10 +56,46 @@ export default class ReplicaService extends EventEmitter {
     // order. Finished receipts stay in LMDB and out of every pass.
     #live = new Map();
     #alive = new Map();
+    // What every unfinished operation holds, kept current by #track so that a
+    // question about one endpoint never walks the operations:
+    // endpoint -> ids that will write or read it (plan replicas and source),
+    #claimed = new Map();
+    // endpoint -> ids that touch it at all (also outcomes and prior replicas),
+    #touched = new Map();
+    // staged cache key -> ids that still read from it,
+    #sourced = new Map();
+    // and per id what was entered above, to take it out again.
+    #entered = new Map();
+    // How many unfinished operations are in each state.
+    #counts = { pending: 0, running: 0, blocked: 0 };
 
     #track(op) {
         const settled = terminal(op.state) && (op.cleaned || !(op.state === 'complete' || op.supersededBy));
         if (settled) this.#live.delete(op.id); else this.#live.set(op.id, op.seq);
+        const drop = (index, key) => { const ids = index.get(key); if (ids?.delete(op.id) && !ids.size) index.delete(key); };
+        const add = (index, key) => { let ids = index.get(key); if (!ids) index.set(key, ids = new Set()); ids.add(op.id); };
+        const prior = this.#entered.get(op.id);
+        if (prior) {
+            for (const key of prior.claimed) drop(this.#claimed, key);
+            for (const key of prior.touched) drop(this.#touched, key);
+            if (prior.source) drop(this.#sourced, prior.source);
+            this.#counts[prior.state]--;
+            this.#entered.delete(op.id);
+        }
+        if (terminal(op.state)) return;
+        this.#counts[op.state]++;
+        const claimed = [...op.plan.replicas, ...(op.plan.source ? [op.plan.source] : [])].map(address);
+        const touched = [...new Set([...claimed, ...(op.outcomes || []).map(address), ...(op.base?.replicas || []).map(address)])];
+        const source = op.plan.sourceCacheKey || null;
+        for (const key of claimed) add(this.#claimed, key);
+        for (const key of touched) add(this.#touched, key);
+        if (source) add(this.#sourced, source);
+        this.#entered.set(op.id, { claimed, touched, source, state: op.state });
+    }
+    /** Whether an unfinished operation other than `except` reads `cacheKey`. */
+    #stillSourced(cacheKey, except = null) {
+        for (const id of this.#sourced.get(cacheKey) || []) if (id !== except) return true;
+        return false;
     }
     *#unfinished() {
         for (const id of this.#live.keys()) {
@@ -63,15 +104,38 @@ export default class ReplicaService extends EventEmitter {
         }
     }
     // Derived, process-local lookups. The durable ledgers remain authoritative.
-    // Invalidate on BOTH sides of an owner transaction, including rollback;
-    // callbacks inside the transaction must not leave a speculative cache.
-    #updateOwners(action, { operationsChanged = false } = {}) {
-        this.#ownerEndpoints = null;
-        if (operationsChanged) this.#latestOperations = null;
+    // #putOwner and #removeOwner keep them current; a transaction that rolls
+    // back leaves them describing writes that never happened, so they are
+    // dropped and rebuilt from the ledgers on the next question.
+    #updateOwners(action) {
         try { return this.#stored.index.transaction(action); }
-        finally {
+        catch (error) {
             this.#ownerEndpoints = null;
-            if (operationsChanged) this.#latestOperations = null;
+            this.#latestOperations = null;
+            throw error;
+        }
+    }
+    #putOwner(record) {
+        const prior = this.#ownerEndpoints ? this.#owners.get(record.owner) : null;
+        this.#owners.putSync(record.owner, record);
+        this.#reindexOwner(record.owner, prior, record);
+    }
+    #removeOwner(id) {
+        const prior = this.#ownerEndpoints ? this.#owners.get(id) : null;
+        this.#owners.removeSync(id);
+        this.#reindexOwner(id, prior, null);
+    }
+    #reindexOwner(id, prior, next) {
+        const endpoints = this.#ownerEndpoints;
+        if (!endpoints) return;
+        for (const replica of prior?.replicas || []) {
+            const owners = endpoints.get(address(replica));
+            if (owners?.delete(id) && !owners.size) endpoints.delete(address(replica));
+        }
+        for (const replica of next?.replicas || []) {
+            const endpoint = address(replica);
+            if (!endpoints.has(endpoint)) endpoints.set(endpoint, new Set());
+            endpoints.get(endpoint).add(id);
         }
     }
     ownersAt(backend, key, prefix = '') {
@@ -111,8 +175,9 @@ export default class ReplicaService extends EventEmitter {
             const archived = `retired:${owner}:${randomUUID()}`;
             this.#updateOwners(() => {
                 for (const op of rows) this.#ops.putSync(op.id, { ...op, owner: archived });
-                this.#owners.removeSync(owner);
-            }, { operationsChanged: true });
+                this.#removeOwner(owner);
+            });
+            this.#latestOperations?.delete(owner);
         });
     }
     constructor(stored, { retryIntervalMs = 1000, autoStart = true, captureAllWrites = false, ownerGuard = null } = {}) {
@@ -162,14 +227,17 @@ export default class ReplicaService extends EventEmitter {
     capabilities(backendName) {
         const backend = this.#stored.getBackend(backendName);
         const driver = backend?.config?.driver;
+        // Removing or replacing a copy without being asked needs a way back:
+        // the retained versions of a file backend, or a remote that moves
+        // what it removes into a trash of its own (`recoverable`).
+        const recoverable = Boolean(this.#stored.retention && (driver === 'file' || backend?.recoverable === true));
         return {
             available: Boolean(backend),
             create: Boolean(backend?.canWrite && (driver === 'cacache' || typeof backend.createFrom === 'function')),
-            // Destructive automatic operations need recovery AND conditional
-            // execution. Remote drivers must explicitly implement that contract.
-            retire: Boolean(driver === 'file' && backend.canDelete && this.#stored.retention),
+            retire: Boolean(recoverable && backend.canDelete),
             directories: Boolean(driver === 'file' && backend?.canWrite),
-            overwrite: Boolean(driver === 'file' && backend.canWrite && this.#stored.retention),
+            // A remote replaces a copy by trashing the old one first.
+            overwrite: Boolean(recoverable && backend.canWrite && (driver === 'file' || backend.canDelete)),
         };
     }
 
@@ -262,13 +330,19 @@ export default class ReplicaService extends EventEmitter {
     commitIngress(entry) { if (entry) this.#ingress.putSync(entry.cacheKey, { ...entry, state: 'committed' }); }
     async discardIngress(entry) {
         if (!entry) return;
-        for (const value of this.#unfinished()) if (value.plan.sourceCacheKey === entry.cacheKey) return;
+        if (this.#stillSourced(entry.cacheKey)) return;
         await this.#stored.cache.delete(entry.cacheKey);
         this.#ingress.removeSync(entry.cacheKey);
     }
     get hasIngress() { return this.#ingress.getKeysCount() > 0; }
     assertIdleEndpoint(backend, key, { directory = false, except = null } = {}) {
-        const matches = r => r.backend === backend && (r.key === key || (directory && r.key.startsWith(`${key}/`)));
+        if (!directory) {
+            for (const id of this.#touched.get(address({ backend, key })) || []) {
+                if (id !== except) throw failure('OPERATION_PENDING', `Finish storage operation ${id} before changing this path`);
+            }
+            return;
+        }
+        const matches = r => r.backend === backend && (r.key === key || r.key.startsWith(`${key}/`));
         for (const value of this.#unfinished()) {
             if (value.id === except) continue;
             if ([...value.plan.replicas, ...value.outcomes, ...(value.base?.replicas || []), ...(value.plan.source ? [value.plan.source] : [])].some(matches)) {
@@ -320,10 +394,10 @@ export default class ReplicaService extends EventEmitter {
             }
             let accepted;
             this.#updateOwners(() => {
-                this.#owners.putSync(plan.owner, { ...base, replicas: [...replicas.values()] });
+                this.#putOwner({ ...base, replicas: [...replicas.values()] });
                 this.#save(previous, { state: 'cancelled', supersededBy: plan.id });
                 accepted = this.submit(plan);
-            }, { operationsChanged: true });
+            });
             return accepted;
         });
     }
@@ -333,7 +407,7 @@ export default class ReplicaService extends EventEmitter {
             const replica = owner?.replicas.find(r => address(r) === address(endpoint));
             if (!replica || (await this.#inspect(replica))?.id !== replica.contentId) throw failure('TARGET_CHANGED', 'Cannot adopt an unknown or changed replica');
             replica.managed = true;
-            this.#updateOwners(() => this.#owners.putSync(ownerId, owner));
+            this.#updateOwners(() => this.#putOwner(owner));
         });
     }
     async audit(id) {
@@ -343,7 +417,7 @@ export default class ReplicaService extends EventEmitter {
             // Copy-only targets no longer in the current plan are historical
             // exports, not a continuing promise to overwrite external edits.
             if (replica.mirror === false) continue;
-            const current = await this.#inspect(replica);
+            const current = await this.#observed(replica);
             if (!current || (replica.kind !== 'directory' && current.id !== replica.contentId)) {
                 differences.push({ backend: replica.backend, key: replica.key, reason: current ? 'changed' : 'missing' });
             }
@@ -351,6 +425,19 @@ export default class ReplicaService extends EventEmitter {
         return differences;
     }
     owners(prefix = '') { return [...this.#owners.getRange()].map(r => clone(r.value)).filter(r => r.owner.startsWith(prefix)); }
+    /** The ids of the owners under `prefix`, without reading their records. */
+    ownerIds(prefix = '') {
+        const ids = [];
+        for (const key of this.#owners.getKeys(prefix ? { start: prefix } : {})) {
+            if (!String(key).startsWith(prefix)) break;
+            ids.push(key);
+        }
+        return ids;
+    }
+    /** Every ingress pin: bytes written through the API that no finished
+     * operation has accounted for yet (`owner` is null for a file no owner
+     * claimed when it was written). */
+    ingress() { return [...this.#ingress.getRange()].map(r => clone(r.value)); }
     async recordRelocation(backend, from, to, { directory = false } = {}) {
         return this.#stored.withStorageMutation(async () => {
             const affected = r => r.backend === backend && (r.key === from || (directory && r.key.startsWith(`${from}/`)));
@@ -366,15 +453,31 @@ export default class ReplicaService extends EventEmitter {
                 }
                 updates.push(owner);
             }
-            this.#updateOwners(() => { for (const owner of updates) this.#owners.putSync(owner.owner, owner); });
+            this.#updateOwners(() => { for (const owner of updates) this.#putOwner(owner); });
             this.moveIngress(backend, from, backend, to, { directory });
         });
     }
     list({ owner, limit = 100, after = 0, active = false } = {}) {
-        const all = (active ? [...this.#unfinished()] : [...this.#ops.getRange()].map(r => r.value))
-            .filter(r => (!owner || r.owner === owner) && r.seq > after).sort((a, b) => a.seq - b.seq);
-        const operations = all.slice(0, Math.min(1000, Math.max(1, limit))).map(clone);
-        return { operations, next: all.length > operations.length ? operations.at(-1).seq : null, head: this.#meta.get('head') || 0 };
+        const most = Math.min(1000, Math.max(1, limit));
+        const wanted = r => (!owner || r.owner === owner) && r.seq > after;
+        const head = this.#meta.get('head') || 0;
+        if (!active) {
+            const all = [...this.#ops.getRange()].map(r => r.value).filter(wanted).sort((a, b) => a.seq - b.seq);
+            const operations = all.slice(0, most).map(clone);
+            return { operations, next: all.length > operations.length ? operations.at(-1).seq : null, head };
+        }
+        // Unfinished work is tracked in seq order: read one page of it, and
+        // one more row to know whether another page follows.
+        const operations = [];
+        let more = false;
+        for (const [id, seq] of this.#live) {
+            if (seq <= after) continue;
+            const value = this.#ops.get(id);
+            if (!value || terminal(value.state) || !wanted(value)) continue;
+            if (operations.length === most) { more = true; break; }
+            operations.push(clone(value));
+        }
+        return { operations, next: more ? operations.at(-1).seq : null, head };
     }
     retry(id) {
         const op = this.get(id);
@@ -384,10 +487,20 @@ export default class ReplicaService extends EventEmitter {
         return this.drain().then(() => this.get(id));
     }
     /** How many unfinished operations are in each state. */
-    counts() {
-        const counts = { pending: 0, running: 0, blocked: 0 };
-        for (const value of this.#unfinished()) counts[value.state]++;
-        return counts;
+    counts() { return { ...this.#counts }; }
+    /** Run now the operations that are waiting out a retry delay and read or
+     * write `backend`, for a caller that has just seen it answer. Returns how many. */
+    retryBackend(backend) {
+        let count = 0;
+        for (const value of [...this.#unfinished()]) {
+            if (value.state !== 'pending' || !(value.nextAt > Date.now())) continue;
+            const plan = value.plan || {};
+            if (plan.source?.backend !== backend && ![...(plan.replicas || []), ...(plan.release || [])].some(r => r.backend === backend)) continue;
+            this.#save(clone(value), { nextAt: 0 });
+            count++;
+        }
+        if (count) { this.#requested = true; this.drain().catch(error => this.emit('fault', error)); }
+        return count;
     }
     /** Put every blocked operation back on the queue. Returns how many. */
     retryBlocked() {
@@ -419,8 +532,7 @@ export default class ReplicaService extends EventEmitter {
         const pending = op.plan.replicas.filter((r, i) => op.outcomes[i]?.state !== 'verified');
         const kept = this.#stored.forgetPendingReplicas(op.plan.contentId, pending);
         if (op.stageKey) await this.#stored.cache.delete(op.stageKey);
-        const shared = [...this.#unfinished()].some(value => value.plan.sourceCacheKey === op.plan.sourceCacheKey);
-        if (op.plan.sourceCacheKey && kept && !shared) await this.#stored.cache.delete(op.plan.sourceCacheKey);
+        if (op.plan.sourceCacheKey && kept && !this.#stillSourced(op.plan.sourceCacheKey)) await this.#stored.cache.delete(op.plan.sourceCacheKey);
     }
     /** A backend was removed for good. Unfinished work that reads from it or
      * writes to it is cancelled and owners stop claiming replicas on it, so
@@ -433,7 +545,7 @@ export default class ReplicaService extends EventEmitter {
             }
             const changed = this.owners().filter(owner => owner.replicas.some(r => r.backend === name));
             this.#updateOwners(() => {
-                for (const owner of changed) this.#owners.putSync(owner.owner, { ...owner, replicas: owner.replicas.filter(r => r.backend !== name) });
+                for (const owner of changed) this.#putOwner({ ...owner, replicas: owner.replicas.filter(r => r.backend !== name) });
             });
             return changed.length;
         });
@@ -572,7 +684,7 @@ export default class ReplicaService extends EventEmitter {
             const base = this.owner(op.owner) || { owner: op.owner, replicas: [] };
             const kept = base.replicas.filter(r => !outcomes.some(n => address(n) === address(r))).map(r => ({ ...r, mirror: false }));
             this.#updateOwners(() => {
-                this.#owners.putSync(op.owner, { owner: op.owner, operationId: op.id, contentId: op.plan.contentId, replicas: [...kept, ...outcomes], updatedAt: Date.now() });
+                this.#putOwner({ owner: op.owner, operationId: op.id, contentId: op.plan.contentId, replicas: [...kept, ...outcomes], updatedAt: Date.now() });
                 Object.assign(op, { base, outcomes, state: 'complete', phase: 'complete', updatedAt: Date.now() });
                 this.#ops.putSync(op.id, op);
             });
@@ -597,7 +709,7 @@ export default class ReplicaService extends EventEmitter {
         if (successor?.state !== 'complete') return;
         if (op.stageKey) await this.#stored.cache.delete(op.stageKey);
         if (op.plan.sourceCacheKey) {
-            for (const value of this.#unfinished()) if (value.plan.sourceCacheKey === op.plan.sourceCacheKey) return;
+            if (this.#stillSourced(op.plan.sourceCacheKey)) return;
             await this.#stored.cache.delete(op.plan.sourceCacheKey);
         }
         Object.assign(op, { cleaned: true });
@@ -611,9 +723,19 @@ export default class ReplicaService extends EventEmitter {
     }
     /** The SHA-256 a remote itself vouches for in a row: recorded with an
      * upload it checked (S3) or computed by the service from the bytes it
-     * holds (Drive). Local files are always read. */
+     * holds (Drive). */
     #checked(backend, row) {
         return backend.type === 'remote' ? (row?.sha256 || row?.checksums?.sha256 || null) : null;
+    }
+    /** What a finished replica holds, without a request per object: a remote
+     * answers from the index its listings and change feed keep, a local file
+     * from its recorded checksum while it is unchanged on disk. */
+    async #observed(replica) {
+        const backend = this.#backend(replica.backend);
+        if (backend.type !== 'remote' || replica.kind === 'directory') return this.#inspect(replica);
+        const meta = await this.#stored.stat(`${replica.backend}:${replica.key}`);
+        const held = meta?.locations?.some(l => l.backend === replica.backend && l.key === replica.key && l.synced !== false);
+        return held && meta.checksums?.sha256 ? { id: `sha256:${meta.checksums.sha256}` } : null;
     }
     async #reachable(backend) {
         if (typeof backend.verifyRoot !== 'function') return;
@@ -631,7 +753,12 @@ export default class ReplicaService extends EventEmitter {
         const stat = endpoint.kind === 'directory' ? await backend.statContainer(endpoint.key) : await backend.stat(endpoint.key);
         if (!stat) return null;
         if (endpoint.kind === 'directory') return { kind: 'directory' };
-        const checked = this.#checked(backend, stat);
+        // A remote vouches for its row, a content store for its address, and
+        // a local file that is still the one that was hashed (same size, time
+        // and inode) for its recorded checksum. Anything else is read.
+        const checked = this.#checked(backend, stat)
+            || (await backend.contentFile?.(endpoint.key))?.sha256
+            || this.#stored.recordedChecksum(endpoint.backend, endpoint.key, stat);
         if (checked) return { id: `sha256:${checked}`, stat };
         const input = await backend.get(endpoint.key, { stream: true });
         if (!input) throw failure('SOURCE_CHANGED', `Cannot read ${endpoint.backend}:${endpoint.key}`, true);
@@ -641,80 +768,160 @@ export default class ReplicaService extends EventEmitter {
         if (!after || ['size', 'modified', 'ino', 'dev', 'id'].some(k => stat[k] !== after[k])) throw failure('SOURCE_CHANGED', `File changed while reading ${endpoint.key}`, true);
         return { id: `sha256:${hash.digest('hex')}`, stat: after };
     }
+    /** Hold the bytes of this operation under its own cache key until it is
+     * finished. Content the workspace already keeps by its digest (an ingress
+     * pin, a blob of the content store) is entered without copying it; a
+     * file anywhere else is copied in and hashed on the way. */
     async #stage(op) {
         const stageKey = `replica-operation:${op.id}`;
-        let info = await this.#stored.cache.getInfo(stageKey);
-        if (info) {
+        const expected = (op.plan.contentId || op.base?.contentId)?.slice(7);
+        const cache = this.#stored.cache;
+        const digest = async info => {
+            const addressed = sha256Of(info.integrity);
+            if (addressed) return addressed;
             const hash = createHash('sha256');
-            for await (const chunk of this.#stored.cache.getStream(stageKey)) hash.update(chunk);
-            if (`sha256:${hash.digest('hex')}` !== (op.plan.contentId || op.base?.contentId)) throw failure('STAGING_CORRUPT', 'Recovery content failed verification');
+            for await (const chunk of cache.getStream(stageKey)) hash.update(chunk);
+            return hash.digest('hex');
+        };
+        let info = await cache.getInfo(stageKey);
+        if (info) {
+            if (await digest(info) !== expected) throw failure('STAGING_CORRUPT', 'Recovery content failed verification');
             this.#save(op, { stageKey });
             return info;
         }
-        const source = op.plan.source || op.base?.replicas?.find(r => r.kind !== 'directory');
-        if (op.plan.sourceCacheKey) {
-            const hash = createHash('sha256');
-            const tap = new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(null, chunk); } });
-            await pipeline(this.#stored.cache.getStream(op.plan.sourceCacheKey), tap, this.#stored.cache.putStream(stageKey, { operation: op.id }));
-            if (`sha256:${hash.digest('hex')}` !== op.plan.contentId) {
-                await this.#stored.cache.delete(stageKey);
-                throw failure('STAGING_CORRUPT', 'Transfer source failed checksum verification');
-            }
+        const entered = async wrong => {
+            info = await cache.getInfo(stageKey);
+            if (await digest(info) !== expected) { await cache.delete(stageKey); throw wrong; }
             this.#save(op, { stageKey, phase: 'place' });
-            return this.#stored.cache.getInfo(stageKey);
+            return info;
+        };
+        if (op.plan.sourceCacheKey) {
+            if (!await cache.alias(stageKey, op.plan.sourceCacheKey, { operation: op.id })) throw failure('NO_SOURCE', 'The staged content of this operation is gone');
+            return entered(failure('STAGING_CORRUPT', 'Transfer source failed checksum verification'));
         }
-        if (!source) throw failure('NO_SOURCE', 'No recoverable byte source was supplied');
-        const backend = this.#backend(source.backend);
-        if (typeof backend.verifyRoot === 'function' && !(await backend.verifyRoot()).ok) throw failure('BACKEND_UNAVAILABLE', `Backend ${source.backend} is offline`, true);
-        const before = await backend.stat(source.key);
-        if (!before) throw failure('SOURCE_MISSING', `Source ${source.backend}:${source.key} is missing`);
+        const planned = op.plan.source || op.base?.replicas?.find(r => r.kind !== 'directory');
+        if (!planned) throw failure('NO_SOURCE', 'No recoverable byte source was supplied');
+        // The planned source may be a copy this operation has already given a
+        // new key. The bytes are then read from a destination it has verified;
+        // they are hashed on the way in like any other source.
+        let source = planned, backend, before;
+        for (const candidate of [planned, ...op.outcomes.filter(o => o?.state === 'verified' && o.kind !== 'directory')]) {
+            backend = this.#backend(candidate.backend);
+            if (typeof backend.verifyRoot === 'function' && !(await backend.verifyRoot()).ok) {
+                if (candidate === planned) throw failure('BACKEND_UNAVAILABLE', `Backend ${candidate.backend} is offline`, true);
+                continue;
+            }
+            before = await backend.stat(candidate.key);
+            if (before) { source = candidate; break; }
+        }
+        if (!before) throw failure('SOURCE_MISSING', `Source ${planned.backend}:${planned.key} is missing`);
+        const changed = failure('SOURCE_CHANGED', 'Source no longer contains the accepted content version');
+        const blob = await backend.contentFile?.(source.key);
+        if (blob) {
+            if (blob.sha256 !== expected) throw changed;
+            if (await cache.link(stageKey, blob.file, blob, { operation: op.id })) return entered(changed);
+        }
         const input = await backend.get(source.key, { stream: true });
         if (!input) throw failure('SOURCE_MISSING', 'Source is unreadable');
         const hash = createHash('sha256');
         const tap = new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(null, chunk); } });
-        await pipeline(Buffer.isBuffer(input) ? Readable.from([input]) : input, tap, this.#stored.cache.putStream(stageKey, { operation: op.id }));
-        const actual = `sha256:${hash.digest('hex')}`;
-        const expected = op.plan.contentId || op.base?.contentId;
+        await pipeline(Buffer.isBuffer(input) ? Readable.from([input]) : input, tap, cache.putStream(stageKey, { operation: op.id }));
         const after = await backend.stat(source.key);
-        if (actual !== expected || !after || ['size', 'modified', 'ino', 'dev', 'id'].some(k => before[k] !== after[k])) {
-            await this.#stored.cache.delete(stageKey);
-            throw failure('SOURCE_CHANGED', 'Source no longer contains the accepted content version');
+        if (hash.digest('hex') !== expected || !after || ['size', 'modified', 'ino', 'dev', 'id'].some(k => before[k] !== after[k])) {
+            await cache.delete(stageKey);
+            throw changed;
         }
-        info = await this.#stored.cache.getInfo(stageKey);
+        info = await cache.getInfo(stageKey);
         this.#save(op, { stageKey, phase: 'place' });
         return info;
+    }
+    /** A copy this owner manages on the same backend, with these bytes, under
+     * a key the plan no longer asks for, is given the new key instead of
+     * being written again and then removed: a rename on a disk, a copy inside
+     * the bucket or a reparent on a remote. Returns `{ row }` for the copy
+     * that was moved (`row` is what a remote answered with), null when none
+     * was; `left` collects the addresses that are empty now. */
+    async #relocate(op, outcome, origin, left) {
+        const kept = r => [...op.plan.replicas, ...(op.plan.preserve || [])].some(p => address(p) === address(r));
+        const remote = this.#backend(outcome.backend).type === 'remote';
+        for (const old of op.base.replicas) {
+            if (old.backend !== outcome.backend || old.kind === 'directory' || old.mirror === false || !old.managed) continue;
+            if (old.contentId !== op.plan.contentId || kept(old) || this.#otherClaims(op, old)) continue;
+            // A remote checks the bytes at the old key as part of its rename.
+            if (!remote && (await this.#inspect(old))?.id !== op.plan.contentId) continue;
+            const moved = await this.#stored.renameObject(old.backend, old.key, outcome.key, { ifMatch: op.plan.contentId.slice(7), origin });
+            if (!moved.ok) continue;
+            left.add(address(old));
+            return { row: moved.row || null };
+        }
+        return null;
+    }
+    /** A managed copy that holds neither the version this owner last wrote
+     * there nor the one being written was edited there while the owner changed
+     * elsewhere. Both versions are kept: the one found moves beside itself as
+     * `name (conflict <date>).ext`, where it is indexed as a file of its own,
+     * and the key is free for the version being written. */
+    async #setAside(op, target, current) {
+        const backend = this.#backend(target.backend);
+        const dot = target.key.lastIndexOf('.');
+        const split = dot > target.key.lastIndexOf('/') + 1 ? dot : target.key.length;
+        const stamp = new Date().toISOString().slice(0, 10);
+        let key, n = 1;
+        do { key = `${target.key.slice(0, split)} (conflict ${stamp}${n > 1 ? ` ${n}` : ''})${target.key.slice(split)}`; n++; } while (await backend.stat(key));
+        const moved = await this.#stored.renameObject(target.backend, target.key, key, { ifMatch: current.id.slice(7), origin: `replica:${op.id}` });
+        if (!moved.ok) throw failure('TARGET_CHANGED', `A managed replica changed since its last verified version and could not be set aside (${moved.reason})`);
+        const entry = { backend: target.backend, from: target.key, key, contentId: current.id };
+        this.#save(op, { setAside: [...(op.setAside || []), entry] });
+        this.emit('conflict', { owner: op.owner, operation: op.id, ...entry });
+    }
+    /** Put the staged file at a key of a remote. `found` is an older version
+     * this owner may replace: it goes to the backend's trash first, so the
+     * upload itself only ever creates. */
+    async #upload(backend, outcome, source, found, op) {
+        if (found) {
+            const gone = await this.#stored.removeObject(outcome.backend, outcome.key, { ifMatch: found.id.slice(7), origin: `replica:${op.id}` });
+            if (!gone.ok) return gone;
+        }
+        try { return { ok: true, row: await backend.createFrom(outcome.key, source, { sha256: op.plan.contentId.slice(7) }) }; }
+        catch (error) {
+            if (error.code === 'EEXIST') return { ok: false, reason: 'precondition-failed' };
+            throw error;
+        }
     }
     #otherClaims(op, endpoint) {
         const wanted = address(endpoint);
         for (const value of this.ownersAt(endpoint.backend, endpoint.key)) {
             if (value.owner !== op.owner && value.replicas.some(r => address(r) === wanted)) return true;
         }
-        for (const value of this.#unfinished()) {
-            if (value.id !== op.id
-                && [...value.plan.replicas, ...(value.plan.source ? [value.plan.source] : [])].some(r => address(r) === wanted)) return true;
-        }
+        for (const id of this.#claimed.get(wanted) || []) if (id !== op.id) return true;
         return false;
     }
     async #apply(op) {
         this.#assertOwnerActive(op);
         if (!op.base) this.#save(op, { base: this.owner(op.owner) || { owner: op.owner, replicas: [] } });
-        const files = op.plan.replicas.some(r => r.kind !== 'directory');
-        // An immutable staging pin is retained for the entire operation, even
-        // when workspace:data is released or the original is moved externally.
-        const info = (files || op.base.replicas.some(r => r.kind !== 'directory')) ? await this.#stage(op) : null;
+        // The bytes are staged when the first destination needs them, and the
+        // pin then stays for the rest of the operation, also after
+        // workspace:data is released or the original is moved externally. A
+        // pass that finds every destination in place stages nothing.
+        let info = null;
+        const staged = async () => info ??= await this.#stage(op);
+        // Addresses whose copy this pass moved to another key.
+        const left = new Set();
         for (let i = 0; i < op.plan.replicas.length; i++) {
             this.#assertOwnerActive(op);
             const target = op.plan.replicas[i];
             let outcome = op.outcomes[i];
             const backend = this.#backend(target.backend);
-            // What the destination holds, when this pass has just looked.
-            let seen;
+            // What the destination holds, when this pass has just looked, and
+            // the row a remote answered an upload with.
+            let seen, row = null;
             if (!outcome) {
                 const previous = op.base.replicas.find(r => r.backend === target.backend && (r.requestedKey || r.key) === target.key);
                 const resolved = previous && target.onConflict === 'rename' ? { ...target, key: previous.key } : target;
-                const current = await this.#inspect(resolved);
+                let current = await this.#inspect(resolved);
                 if (previous?.managed && current?.id && current.id !== previous.contentId && current.id !== op.plan.contentId) {
-                    throw failure('TARGET_CHANGED', 'A managed replica changed since its last verified version');
+                    await this.#setAside(op, resolved, current);
+                    current = null;
                 }
                 outcome = { ...resolved, requestedKey: target.key, contentId: op.plan.contentId || null, state: 'pending',
                     managed: Boolean(previous?.managed || !current || target.adopt === true
@@ -747,19 +954,27 @@ export default class ReplicaService extends EventEmitter {
                     if (found && found.id !== outcome.expected) throw failure('TARGET_CHANGED', 'Destination changed after the plan was accepted');
                     if (!found && outcome.expected && outcome.state !== 'pending') throw failure('TARGET_CHANGED', 'A previously completed destination disappeared');
                     this.#assertOwnerActive(op);
-                    const res = backend.config.driver === 'cacache'
-                        ? await this.#stored.put(info.path, { backends: [outcome.backend], key: outcome.key, origin: `replica:${op.id}` })
-                        : await this.#stored.writeObject(outcome.backend, outcome.key, info.path, {
-                        sha256: op.plan.contentId.slice(7),
-                        ...(found ? { ifMatch: found.id.slice(7) } : { ifNoneMatch: '*' }),
-                        origin: `replica:${op.id}`,
-                    });
-                    if (!res?.ok) throw failure(res?.reason || 'WRITE_FAILED', `Replica write failed: ${res?.reason || 'unknown'}`);
-                    const verified = await this.#inspect(outcome);
-                    if (verified?.id !== op.plan.contentId) throw failure('VERIFY_FAILED', 'Destination verification failed');
+                    const origin = `replica:${op.id}`;
+                    const relocated = found ? null : await this.#relocate(op, outcome, origin, left);
+                    if (relocated) row = relocated.row;
+                    else {
+                        const { path: source } = await staged();
+                        const res = backend.config.driver === 'cacache'
+                            ? await this.#stored.put(source, { backends: [outcome.backend], key: outcome.key, origin })
+                            : backend.type === 'remote' ? await this.#upload(backend, outcome, source, found, op)
+                                : await this.#stored.writeObject(outcome.backend, outcome.key, source, {
+                                    sha256: op.plan.contentId.slice(7),
+                                    ...(found ? { ifMatch: found.id.slice(7) } : { ifNoneMatch: '*' }),
+                                    origin,
+                                });
+                        if (!res?.ok) throw failure(res?.reason || 'WRITE_FAILED', `Replica write failed: ${res?.reason || 'unknown'}`);
+                        row = res.row || null;
+                    }
+                    const verified = (row && this.#checked(backend, row)) || (await this.#inspect(outcome))?.id.slice(7);
+                    if (verified !== op.plan.contentId.slice(7)) throw failure('VERIFY_FAILED', 'Destination verification failed');
                 }
             }
-            if (target.kind !== 'directory') await this.#stored.acknowledgeReplica(outcome.backend, outcome.key, op.plan.contentId, `replica:${op.id}`);
+            if (target.kind !== 'directory') await this.#stored.acknowledgeReplica(outcome.backend, outcome.key, op.plan.contentId, `replica:${op.id}`, row);
             outcome.state = 'verified';
             this.#save(op, { outcomes: op.outcomes });
         }
@@ -774,6 +989,8 @@ export default class ReplicaService extends EventEmitter {
                 await this.#stored.removeEmptyDirectory(old.backend, old.key);
                 continue;
             }
+            // A copy this pass moved to its new key left nothing behind.
+            if (left.has(address(old))) continue;
             const found = await this.#inspect(old);
             if (!found) continue;
             if (found.id !== old.contentId) throw failure('TARGET_CHANGED', 'The replica to remove has been edited');
@@ -805,7 +1022,7 @@ export default class ReplicaService extends EventEmitter {
         const owner = { owner: op.owner, operationId: op.id, contentId: op.plan.contentId || op.base.contentId,
             replicas: [...preserved, ...op.outcomes], updatedAt: Date.now() };
         this.#updateOwners(() => {
-            this.#owners.putSync(op.owner, owner);
+            this.#putOwner(owner);
             Object.assign(op, { state: 'complete', phase: 'complete', updatedAt: Date.now() });
             this.#ops.putSync(op.id, op);
         });

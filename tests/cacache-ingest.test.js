@@ -42,11 +42,12 @@ test('explicit collection reclaims unreferenced blobs without scrubbing live byt
     for (const store of [backend, cache]) {
         await store.put('a', Buffer.from('shared'));
         await store.put('b', Buffer.from('shared'));
-        await store.put('dead', Buffer.from('unreferenced'));
+        await store.put('stray', Buffer.from('unreferenced'));
         const live = await cacache.get.info(store.root, 'a');
-        const dead = await cacache.get.info(store.root, 'dead');
+        const stray = await cacache.get.info(store.root, 'stray');
         await store.delete('a');
-        await store.delete('dead');
+        // Content whose key went missing without the store removing it.
+        await cacache.rm.entry(store.root, 'stray', { removeFully: true });
         // Collection must not decide to destroy a referenced damaged blob.
         // Recovery/integrity scrubbing is a separate, explicit operation.
         await fs.writeFile(live.path, 'damaged but still referenced');
@@ -54,7 +55,7 @@ test('explicit collection reclaims unreferenced blobs without scrubbing live byt
         await fs.writeFile(path.join(store.root, 'tmp', 'active'), 'upload');
         const result = await store.collectGarbage();
         assert.equal(result.reclaimedCount, 1);
-        await assert.rejects(fs.stat(dead.path), { code: 'ENOENT' });
+        await assert.rejects(fs.stat(stray.path), { code: 'ENOENT' });
         assert.equal(await fs.readFile(live.path, 'utf8'), 'damaged but still referenced');
         assert.equal(await fs.readFile(path.join(store.root, 'tmp', 'active'), 'utf8'), 'upload');
         assert.ok(await cacache.get.info(store.root, 'b'));
@@ -173,17 +174,25 @@ test('remote uploads stream directly into the transient cache and retain sync me
     assert.equal((await stored.locations(result.id))[0].synced, true);
 });
 
-test('collection preserves each digest of an entry using multiple hash algorithms', async t => {
+test('an entry with several digests keeps every content file through collection and waits for collection when deleted', async t => {
     const { root } = await setup(t);
-    const cache = new Cache({ path: path.join(root, 'multi'), algorithms: ['sha256', 'sha512'] });
+    const cache = new Cache({ path: path.join(root, 'multi') });
     t.after(() => cache.stop());
     const bytes = Buffer.from('multiple digests');
-    await cache.put('multi', bytes);
+    // Such an entry has one content file per digest; the store writes none itself.
+    await cacache.put(cache.root, 'multi', bytes, { algorithms: ['sha256', 'sha512'] });
     assert.equal((await cache.collectGarbage()).reclaimedCount, 0);
     for (const algorithm of ['sha256', 'sha512']) {
         const integrity = `${algorithm}-${createHash(algorithm).update(bytes).digest('base64')}`;
         assert.deepEqual(await cacache.get.byDigest(cache.root, integrity), bytes);
     }
+    assert.deepEqual((await cache.get('multi')).data, bytes);
+    await cache.put('own', bytes);
+    assert.match((await cache.getInfo('own')).integrity, /^sha256-\S+$/);
+    await cache.delete('multi');
+    assert.deepEqual((await cache.get('own')).data, bytes);
+    await cache.delete('own');
+    assert.equal((await cache.collectGarbage()).reclaimedCount, 1);
 });
 
 test('index compaction keeps the newest value, metadata and aliases without touching blobs', async t => {

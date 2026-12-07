@@ -285,15 +285,16 @@ test('retained and quarantined versions survive writes through an already open i
     assert.equal(await fs.readFile(path.join(c.root, 'a/live'), 'utf8'), 'new version');
 });
 
-test('garbage collection preserves other keys sharing bytes and removes content after the final release', async t => {
+test('bytes stay while another key shares them and leave the disk with the final release', async t => {
     const c = await setup(t), backend = c.stored.getBackend('data');
     await backend.put('first', Buffer.from('same'));
     await backend.put('second', Buffer.from('same'));
+    const { file } = await backend.contentFile('second');
     await backend.delete('first'); await backend.collectGarbage();
     assert.equal((await backend.get('second')).toString(), 'same');
     await backend.delete('second');
-    const result = await backend.collectGarbage();
-    assert.ok(result.reclaimedCount > 0);
+    await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+    assert.equal((await backend.collectGarbage()).reclaimedCount, 0);
     assert.equal(await backend.stat('second'), null);
 });
 

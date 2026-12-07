@@ -75,7 +75,7 @@ export default class FileBackend extends StorageBackend {
     get tempDir() { return this.#tempDir; }
     get watching() { return !!this.#watcher; }
     static getCapabilities(config = {}) {
-        return { ...super.getCapabilities(config), canEnumerate: true, paths: true, mutableContainers: config.readOnly !== true, upload: config.readOnly !== true };
+        return { ...super.getCapabilities(config), canEnumerate: true, paths: true, mutableContainers: config.readOnly !== true, upload: config.readOnly !== true, trash: config.readOnly !== true };
     }
     get remote() { return this.#remote; }
     get transport() { return this.#transport; }

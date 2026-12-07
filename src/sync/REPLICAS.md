@@ -61,24 +61,45 @@ Unfinished operations are tracked in memory, so a pass never rereads the
 receipts of finished ones.
 `list({ active: true })` lists pending/blocked operations without completed history
 hiding current work. `owner(id)` exposes verified exact-key ownership and content
-versions. `audit(id)` verifies actual physical bytes rather than index presence.
+versions. `audit(id)` reports copies that are missing or no longer hold the
+recorded bytes. It asks the backend for each file's state and reads bytes only
+when that state differs from what was recorded: a local file is taken to hold
+its recorded SHA-256 while its size, modification time and inode are the ones
+recorded with it, and a remote copy answers from its index row, which a scan
+or the change feed keeps current. An unchanged mirror is therefore audited
+without reading it and without a request per object.
 
-The phase order is immutable staging pin, place and verify all destinations,
-retire obsolete owned copies, verify all destinations again, release blob
-locations, commit ownership and completion, release operation pins. Crash replay
+The phase order is place and verify all destinations, retire obsolete owned
+copies, verify all destinations again, release blob locations, commit
+ownership and completion, release operation pins. The source is pinned in
+staging only when a destination needs writing: a source in a blob store is
+entered into the cache by hard link, an ingress pin by a second key for the
+same content, and any other source is copied in and hashed. A destination
+whose bytes this owner already keeps under another key of the same backend is
+not written at all: the old copy is renamed to the new key (a rename on a
+disk, a copy and delete inside a bucket, a reparent on Drive). A destination
+the executor has just written is verified from the checksum computed while
+writing and the file's state afterwards, not by reading it back. Crash replay
 uses the same staged content, names and preconditions. Native file quarantine and
 retained versions use independent inodes; mutable destinations never hardlink
 immutable cache pins. Deletes/overwrites capture the actual old inode so an
 external writer holding it open does not lose its bytes.
 
-Only file backends currently implement automatic recoverable retirement and
-overwrite. Remote drivers must supply equivalent conditional-write and recovery
-semantics before those capabilities are enabled. Copy-only remote creates use
+Automatic recoverable retirement and overwrite need a retention window and a
+backend that can put back what it removes: a file backend, or a remote whose
+driver reports `recoverable`. A path-mode S3 backend keeps what it removes
+under its `.canvas-trash/` prefix; a Google Drive backend moves it into Drive's
+own trash, marked with the id of its trash entry. On such a remote a copy whose
+key changes is renamed by the service (`rename`), an older version goes to the
+backend's trash before the new one is uploaded, and a retired copy can be
+listed and restored through `listTrash` and `restoreTrash` until the window
+ends. Every other remote takes copies only. Copy-only remote creates use
 the same executor through the SyncQueue compatibility adapter. Unsupported
 operations fail before destructive execution.
 
-Cache verification reclaims unreferenced content after key removal, serialized
-against cache streams. Outstanding operation pins remain until completion.
+Releasing a staging key or a blob location removes its bytes from disk at once
+unless another key of that store names them (see "Managed blob uploads and
+maintenance" in the README). Outstanding operation pins remain until completion.
 Managed API edits pin local ingress before publishing the writable file. With
 `replication.captureAllWrites`, new API files are pinned too; the producer must
 either resolve their complete replica plan or call `finishUnmirroredIngress`

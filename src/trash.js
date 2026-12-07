@@ -149,7 +149,7 @@ export default class BackendTrash {
                 backend: backendName, key: item.key, ifNoneMatch: '*', mtime: item.mtime, origin,
             });
         if (item.quarantined && result.reason === 'target-exists') result.reason = 'precondition-failed';
-        if (result?.ok && item.quarantined) await this.stored.refreshObject(backendName, item.key, origin);
+        if (result?.ok && item.quarantined) await this.stored.refreshObject(backendName, item.key, origin, item.sha256);
         if (result?.ok) this.db.putSync(`item:${id}`, { ...item, state: 'restored', restoredAt: Date.now() });
         if (result?.ok && item.cacheKey) {
             await this.stored.cache.delete(item.cacheKey);

@@ -1,9 +1,10 @@
 import cacache from 'cacache';
 import Debug from 'debug';
-import { Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import collectGarbage from './collect-garbage.js';
-import ingestStream from './ingest-stream.js';
+import ingestStream, { linkFile } from './ingest-stream.js';
 import compactIndex from './compact-index.js';
+import { clear, enter, rebuild, remove } from './references.js';
 
 const debug = Debug('stored:cache');
 
@@ -14,20 +15,18 @@ const CACHE_OPTS = { memoize: false };
 
 export default class Cache {
     #root;
-    #algorithms;
     #mutations = Promise.resolve();
 
     constructor(config) {
         if (!config?.path) throw new Error('Cache path required');
         this.#root = config.path;
-        this.#algorithms = config.algorithms || ['sha256'];
         debug(`Cache initialized at "${this.#root}"`);
     }
 
     get root() { return this.#root; }
 
     ingestStream(source, resolveEntry) {
-        return this.#serialize(() => ingestStream(this.#root, source, resolveEntry, this.#algorithms));
+        return this.#serialize(() => ingestStream(this.#root, source, resolveEntry));
     }
 
     // Materializes the entire index into one object — fine for small stores, but
@@ -40,31 +39,50 @@ export default class Cache {
 
     has(key) { return cacache.get.info(this.#root, key); }
 
-    put(key, data, metadata = {}) {
-        return this.#serialize(() => cacache.put(this.#root, key, data, { algorithms: this.#algorithms, metadata, ...CACHE_OPTS }));
+    // Cache entries are working copies: nothing here waits for the disk.
+    #write(source, key, metadata, published) {
+        return ingestStream(this.#root, source, content => { published?.(content); return { key, metadata }; }, { durable: false });
     }
 
+    put(key, data, metadata = {}) {
+        return this.#serialize(() => this.#write(Readable.from([data]), key, metadata));
+    }
+
+    /** A writable that enters `key` once it ends, and emits `integrity`
+     * before the key is published. It holds the mutation lock from its first
+     * byte to its end. */
     putStream(key, metadata = {}) {
-        let sink, release;
+        const input = new PassThrough();
         const self = this;
+        let written;
         return new Writable({
             construct(done) {
                 const output = this;
-                self.#serialize(() => new Promise(resolve => {
-                    release = resolve;
-                    sink = cacache.put.stream(self.#root, key, { algorithms: self.#algorithms, metadata, ...CACHE_OPTS });
-                    sink.on('error', error => output.destroy(error));
-                    sink.on('integrity', value => output.emit('integrity', value));
-                    // cacache initializes content on the first write. An empty
-                    // HTTP/file stream can reach EOF without emitting any chunk.
-                    sink.write(Buffer.alloc(0));
+                written = self.#serialize(() => {
                     done();
-                })).catch(error => output.destroy(error));
+                    return self.#write(input, key, metadata, content => output.emit('integrity', content.integrity));
+                });
+                written.catch(error => output.destroy(error));
             },
-            write(chunk, encoding, done) { sink.write(chunk, encoding, done); },
-            final(done) { sink.once('finish', () => { release(); done(); }); sink.end(); },
-            destroy(error, done) { sink?.destroy(); release?.(); done(error); },
+            write(chunk, encoding, done) { input.write(chunk, encoding, done); },
+            final(done) { input.end(); written.then(() => done(), done); },
+            destroy(error, done) { input.destroy(error || new Error('Cache write abandoned')); done(error); },
         });
+    }
+
+    /** Enter `key` for the content `source` (another key of this cache)
+     * already names. No bytes move. Null when `source` is gone. */
+    alias(key, source, metadata = {}) {
+        return this.#serialize(async () => {
+            const info = await cacache.get.info(this.#root, source);
+            return info ? enter(this.#root, key, info.integrity, { size: info.size, metadata }) : null;
+        });
+    }
+
+    /** Enter `key` for a content file of another store by hard link (see
+     * linkFile). Null when the two cannot share a file. */
+    link(key, file, digest, metadata = {}) {
+        return this.#serialize(() => linkFile(this.#root, key, file, digest, metadata));
     }
 
     get(key) { return cacache.get(this.#root, key, CACHE_OPTS); }
@@ -73,14 +91,16 @@ export default class Cache {
 
     getInfo(key) { return cacache.get.info(this.#root, key); }
 
-    delete(key) { return this.#serialize(() => cacache.rm.entry(this.#root, key, { removeFully: true })); }
+    /** Remove `key`. Its bytes go with it unless another key names them. */
+    delete(key) { return this.#serialize(() => remove(this.#root, key)); }
 
-    clear() { return this.#serialize(() => cacache.rm.all(this.#root)); }
+    clear() { return this.#serialize(() => clear(this.#root)); }
 
     #serialize(action) { const next = this.#mutations.catch(() => {}).then(action); this.#mutations = next; return next; }
     // Explicit maintenance only. verify() reads all bytes and can discard
-    // corrupt content; collection only reclaims blobs without a key reference.
-    verify() { return this.#serialize(() => cacache.verify(this.#root)); }
+    // corrupt content with its keys; collection reclaims content no key names,
+    // which a crash or a damaged key list can leave behind.
+    verify() { return this.#serialize(async () => { const result = await cacache.verify(this.#root); await rebuild(this.#root); return result; }); }
     collectGarbage() { return this.#serialize(() => collectGarbage(this.#root)); }
     compact() { return this.#serialize(() => compactIndex(this.#root)); }
     async stop() { await this.#mutations; }

@@ -15,13 +15,25 @@ known, then publishes it under the content hash. Additional destinations require
 their own copies; keyed filesystem edits and transfers retain their staging and
 precondition checks.
 
-Deleting a cache key releases its reference; unused bytes remain until explicit
-maintenance. Neither the managed backend nor the transient cache scans on a
-timer or during shutdown. `collectGarbage()` on either object walks the index
-and removes unreferenced blobs without reading payloads, rewriting the index,
-or clearing temporary files. It still holds live digest paths in memory and
-excludes writes for that root: schedule it as maintenance, not per deletion.
-Only one writer/maintenance owner may operate on a cache root at a time.
+Deleting a key of the managed backend or of the transient cache removes its
+bytes from disk in the same call, unless another key of that store names the
+same content. A content file is held by its own key (the blob key
+`<aa>/<bb>/<sha256>`) while that key exists, and by every other key listed
+for it in `refs-v1/` beside `content-v2/`; a blob store, where every key is
+a blob key, keeps no lists. A list is written before the index entry it
+stands for, so an interrupted write can leave bytes behind but never removes
+bytes a key still names. A store that has no lists yet writes them from its
+index before its first delete, which reads the whole index once. Both stores
+address content by SHA-256 only.
+
+`collectGarbage()` on either object is for what is left behind: content
+without any key after a crash, a damaged list, or entries with several
+digests. It walks the index, writes the lists again and removes unreferenced
+blobs without reading payloads, rewriting the index or clearing temporary
+files. It holds the live digest paths in memory and excludes writes for that
+root, so it stays explicit maintenance and runs neither on a timer nor during
+shutdown. Only one writer/maintenance owner may operate on a cache root at a
+time.
 
 `compact()` trims obsolete index history for each live key, preserving its newest
 digest and metadata. It neither reads blob contents nor reclaims unused blobs.
@@ -46,8 +58,12 @@ including scans that return no files.
 
 ## Backend Trash
 
-With `retention: { days: 30 }`, file backend deletions record each original path
-in durable Trash metadata. `listTrash(backend, { cursor, limit })` returns
+With `retention: { days: 30 }`, deletions on a backend that keeps a trash
+(`capabilities.trash`: a file backend, an S3 bucket connected as folders and
+files, a Google Drive folder) record each original path in durable Trash
+metadata. A file backend keeps the bytes in the local cache; a remote keeps
+them on the service, out of every listing: S3 under
+`<prefix>/.canvas-trash/<trash id>/<key>`, Drive in its own trash. `listTrash(backend, { cursor, limit })` returns
 `{ items, cursor, retention }`; `restoreTrash(backend, id)` restores the recorded
 path without overwriting an occupied destination. Identical bytes can back
 multiple independent trash items, and overwritten versions are not listed as
@@ -143,7 +159,7 @@ await stored.stop();
 | `cacache` | local | Content-addressable blob store (managed; opaque keys) |
 | `gdrive` | remote | Google Drive folder subtree over OAuth refresh token — see below |
 | `canvas` | remote | One backend of a workspace on a canvas hub, over the objects/sync protocol — see *Sync engine* below |
-| `s3` | remote | S3-compatible bucket/prefix: reads, indexing, polling, conditional create-only uploads, content-addressed blobs |
+| `s3` | remote | S3-compatible bucket/prefix: reads, indexing, polling, conditional uploads, mirror target when connected as folders and files, content-addressed blobs in CAS mode |
 | `http` | remote | Read-only `get` / `stat` |
 
 Register additional drivers at runtime with `BackendManager.register(name, Class)` (`import BackendManager from 'canvas-stored/src/backends/BackendManager.js'`).
@@ -172,22 +188,56 @@ stored.addBackend('gdrive:work', {
   refreshToken: '1//…',                      // offline-access grant (access_type=offline, prompt=consent)
   folderId: 'root',                          // subtree root; default = My Drive
   watch: true,                               // poll changes.list (pollInterval, default 60000 ms)
-  permanentDelete: false,                    // default: delete() trashes instead of purging
+  permanentDelete: false,                    // default: removed files go to Drive's trash; true deletes them for good
 });
 ```
 
 - Keys are `/`-joined Drive *names* below the root folder. Duplicate siblings get a ` (<id-prefix>)` suffix, `/` in a name becomes `∕`. Native Google Docs/Sheets/Slides (no bytes) are skipped.
 - `scan()` takes sha256/sha1/md5 straight from file metadata — no downloads unless you ask for an algorithm Drive doesn't serve.
-- Writes go cache → SyncQueue → `commit(key, path)` (resumable upload, 8 MiB chunks, in-place update when the key exists). Reads (`get`, `getRange`) stream from the API.
-- `watch()` emits `file:add|change|unlink` from the changes feed; renames/moves carry `ino = fileId`, so Stored's rename window rewrites the location in place instead of orphaning the document.
+- Writes go cache → SyncQueue → `commit(key, path)` (resumable upload, 8 MiB chunks, in-place update when the key exists). `commit` and `createFrom` declare the content type found in the file's first bytes, or the one of the key's extension. Reads (`get`, `getRange`) stream from the API.
+- `watch()` emits `file:add|change|unlink` from the changes feed; renames/moves carry `ino = fileId`, so Stored's rename window rewrites the location in place instead of orphaning the document. The feed does not report what the driver itself uploaded, renamed, trashed or restored.
 - `verifyRoot()` → `{ ok, reason: 'unauthorized' | 'root-missing' | 'unreachable' }` is the liveness gate (credentials + root folder).
+
+A writable Drive backend without `permanentDelete` reports `recoverable` and
+the `trash` capability. With a retention window, `stored.replicas.capabilities(name)`
+then grants `retire` and `overwrite`, so a storage policy can keep a folder
+mirrored in Drive.
+
+- `rename(from, to, { ifMatch })` is one `files.update`: a new name, and a new
+  parent folder when the folder changes. The file keeps its id, no bytes are
+  transferred and missing folders are created. An occupied `to` fails with
+  `TARGET_EXISTS`, a `from` whose SHA-256 is not `ifMatch` with
+  `PRECONDITION_FAILED`, a missing `from` with `NOT_FOUND`, and the file
+  stays where it was. Drive has no conditional update, so the bytes and the
+  destination are checked with a request right before the update. The
+  update's answer names the bytes the file holds afterwards; when they are
+  not the ones that were checked, the file is moved back and the rename fails
+  with `PRECONDITION_FAILED`. The returned row is the file as the update
+  answered it (`size`, `modified`, `sha256`).
+- `trashFile(key, id)` moves the file into Drive's own trash and writes the
+  trash entry id into its `canvasTrashId` app property. A file in the trash
+  appears in no listing, scan or lookup.
+- `hasTrashedDirectory(id)`, `restoreTrashedDirectory(id, key)` and
+  `dropTrashedDirectory(id)` find the file again by that property. A restore
+  takes it out of the trash, clears the property and gives it the name and
+  folder of `key`; a folder that no longer exists is created. It is refused
+  while something else has that name. A drop deletes the file permanently.
+- A file someone takes out of the trash in Drive itself is an ordinary file
+  again. The change feed reports it as a new file, and the feed or the next
+  listing removes the property, so the trash entry no longer finds it, even
+  when it is trashed again later.
+- Drive empties its trash after 30 days, whatever the retention window says.
+  App properties belong to the OAuth client that wrote them: a backend
+  reconnected with another client id does not find files trashed before.
+- Without a retention window, or with `permanentDelete`, the backend takes
+  copies only. `delete()` still trashes unless `permanentDelete` is set.
 
 ### S3-compatible backend
 
 ```js
 stored.addBackend('s3:accounting', {
   driver: 's3',
-  bucket: 'accounting',                       // existing bucket; never created by the driver
+  bucket: 'accounting',                       // an existing bucket, unless createBucket is set
   prefix: 'Augmentd/Accounting',               // optional scope within the bucket
   endpoint: 'https://s3.example.com',          // omit for Amazon S3
   region: 'us-east-1',                        // use the region configured by your provider
@@ -196,6 +246,7 @@ stored.addBackend('s3:accounting', {
   secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
   // sessionToken: process.env.S3_SESSION_TOKEN, // optional temporary credentials
   readOnly: false,
+  // createBucket: true,                      // create the bucket when it does not exist
   watch: false,                              // opt in to full-list polling
   pollInterval: 60000,                        // milliseconds, minimum 5000
 });
@@ -208,6 +259,15 @@ it never falls back to the server's ambient IAM credentials. Canvas workspace
 settings expose the same connection fields and redact stored secrets. Rotating
 credentials is supported; changing a workspace backend's bucket, prefix or
 endpoint requires a new backend to preserve existing locations and pending plans.
+
+`verifyRoot()` lists one key under the prefix to learn whether the bucket
+answers. With `createBucket: true` a bucket that does not exist is created by
+that check: `CreateBucket` in the configured `region`, with a
+`LocationConstraint` for every region other than `us-east-1`. A bucket this
+account already owns counts as created. Without the option a missing bucket is
+reported as `{ ok: false, reason: 'NoSuchBucket' }`. An upload to a CAS backend
+does not run the check first, so call `verifyRoot()` once before the first
+write to a bucket that may not exist.
 
 - `get`, streaming/ranged reads, `stat`, paginated `list`, `shape`, `scan`, and
   optional `watch`/`poll` are implemented. Directory nodes come from object keys;
@@ -258,6 +318,25 @@ endpoint requires a new backend to preserve existing locations and pending plans
   of that name, `listManifestFiles()`, `getManifestFile(name)` and
   `deleteManifestFile(name)` do the rest. The owner of the index writes them;
   the driver only stores them.
+- A path-mode backend that may delete (`permanentDelete` not false) reports
+  `recoverable` and the `trash` capability. With a retention window,
+  `stored.replicas.capabilities(name)` then grants `retire` and `overwrite`, so
+  a storage policy can keep a folder mirrored in the bucket:
+  - `rename(from, to, { ifMatch })` is a CopyObject with `CopySourceIfMatch`
+    followed by a delete of the source, so no bytes pass through the driver.
+    An occupied `to` fails with `TARGET_EXISTS`, a `from` whose SHA-256 is not
+    `ifMatch` with `PRECONDITION_FAILED`, a missing `from` with `NOT_FOUND`;
+    none of them changes anything. Through `stored.renameObject` a rename costs
+    two HEADs, the copy and the delete.
+  - `trashFile(key, id)` moves the object to `.canvas-trash/<id>/<key>` under
+    the prefix. Keys under `.canvas-trash/` are refused by every other call
+    and left out of listings and scans. `restoreTrashedDirectory(id, key)`
+    copies it back unless the key is taken, `dropTrashedDirectory(id)` deletes
+    it for good, and the retention sweep drops entries whose window ended.
+  - A copy inside the bucket is one request and therefore limited to 5 GiB,
+    like a path-mode upload. Larger objects cannot be renamed or trashed by
+    the service and block the operation that needs it.
+  - A CAS backend and a bucket without delete rights take copies only.
 - Before allowing writes, each new driver instance tests conditional creation
   on a random key under `<prefix>/.canvas-probe/`, checks the original bytes,
   and deletes its probe. The key needs ListBucket scoped to the prefix, GetObject
@@ -649,7 +728,8 @@ Registered in `BackendManager` via `DRIVERS`:
 | `file` | `local` | complete | CRUD, chokidar `watch`, `scan` |
 | `cacache` | `local` | complete | Content-addressable blob store (cacache); CRUD, no `watch`/`scan` |
 | `http` | `remote` | partial | Read-only `get` / `stat` via `fetch`; `config.baseUrl`, `headers` |
-| `s3` | `remote` | filing/read/blob support | Conditional creates, content-addressed blobs, streaming reads, scan/poll, deletes; mirrors and overwrite disabled |
+| `s3` | `remote` | filing, mirrors (path mode), blobs | Conditional creates, content-addressed blobs, streaming reads, scan/poll, deletes, in-bucket rename and a trash prefix in path mode |
+| `gdrive` | `remote` | filing, mirrors | Resumable uploads, change feed, rename on Drive, Drive's own trash |
 
 Each backend implements `StorageBackend`: `put`, `get`, `delete`, `stat`, `list`; optional `commit` (local, for streaming put), `watch`, `scan`, `stop`.
 
@@ -687,7 +767,7 @@ What it changes:
 ### `cacache` driver config
 
 ```js
-{ driver: 'cacache', root: '/path/to/blobstore', algorithms: ['sha256'] }
+{ driver: 'cacache', root: '/path/to/blobstore' }
 ```
 
 Content-addressable local blob store backed by [cacache](https://www.npmjs.com/package/cacache): bytes are sha-keyed, deduped, and integrity-checked. Same key→value CRUD surface as `file` (`put`/`commit`/`get`/`delete`/`stat`/`list`), so it is a drop-in `type: 'local'` write target - bytes land synchronously on `put`, no `SyncQueue`. `config.root` is the only required field ("the data route"); `nativeUrl` is `null` (the store is internal - `stored://<backend>/<key>` is the sole address) and the store is **not** watched/scanned (a managed write target, not an external source). canvas-server wires it as the opt-in `workspace:data` backend (disabled by default).
