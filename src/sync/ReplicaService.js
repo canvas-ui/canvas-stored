@@ -481,15 +481,40 @@ export default class ReplicaService extends EventEmitter {
         }
         return { operations, next: more ? operations.at(-1).seq : null, head };
     }
+    // A placement saves its pending outcome before trying to write the key.
+    // Read the live occupant under the same lock used to approve recovery.
+    async #reviewConflict(op) {
+        if (op.state !== 'blocked' || op.error?.code !== 'TARGET_CONFLICT') return null;
+        const pending = op.outcomes.filter(r => r?.state === 'pending' && r.kind !== 'directory');
+        if (pending.length !== 1) return { blockedBy: 'UNVERIFIED_TARGET' };
+        const target = pending[0];
+        const recorded = op.error.conflict;
+        if (recorded && address(recorded) !== address(target)) return { blockedBy: 'TARGET_CHANGED' };
+        const { backend, key } = target;
+        const expected = recorded?.contentId ?? target.expected;
+        const current = await this.#inspect(target);
+        if (!expected || current?.id !== expected || expected === op.plan.contentId) {
+            return { backend, key, blockedBy: 'TARGET_CHANGED' };
+        }
+        const conflict = { backend, key, contentId: current.id };
+        if (this.#otherClaims(op, target)) conflict.blockedBy = 'SHARED_REPLICA';
+        return conflict;
+    }
+    async inspectConflict(id) {
+        return this.#stored.withStorageMutation(async () => {
+            const op = this.get(id);
+            return op ? this.#reviewConflict(op) : null;
+        });
+    }
     /** Approve setting aside exactly the reviewed file. The worker checks its
      * digest again while holding the storage mutation lock before moving it. */
     async keepBoth(id, { backend, key, contentId }) {
-        const receipt = await this.#stored.withStorageMutation(() => {
+        const receipt = await this.#stored.withStorageMutation(async () => {
             const op = this.get(id);
             if (!op) throw failure('NOT_FOUND', 'Operation not found');
             if (op.setAside?.some(r => r.backend === backend && r.from === key && r.contentId === contentId)) return op;
-            const conflict = op.error?.conflict;
-            if (op.state !== 'blocked' || op.error?.code !== 'TARGET_CONFLICT' || !conflict
+            const conflict = await this.#reviewConflict(op);
+            if (!conflict || conflict.blockedBy
                 || conflict.backend !== backend || conflict.key !== key || conflict.contentId !== contentId) {
                 throw failure('CONFLICT_CHANGED', 'Inspect the blocked operation again before keeping both files');
             }

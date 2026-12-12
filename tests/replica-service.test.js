@@ -390,3 +390,48 @@ test('a failed submission discards lookups warmed inside its rolled-back transac
     assert.equal(c.stored.replicas.get('op-1'), null);
     assert.equal((await fs.readdir(path.join(c.root, 'a'))).length, 0);
 });
+
+test('inspect a persisted placement without retrying, then keep both after restart', async t => {
+    const c = await setup(t);
+    const backend = 'a', key = 'invoice.pdf';
+    const old = await c.stored.writeObject(backend, key, Buffer.from('original'));
+    const incoming = await c.put('new invoice');
+    const op = await c.run(c.plan(incoming, [{ backend: 'b', key }, { backend, key }]));
+    assert.equal(op.error.code, 'TARGET_CONFLICT');
+    delete op.error.conflict;
+    c.stored.index.openDB('replica.operations.v1').putSync(op.id, op);
+    const { replicas } = await c.reopen();
+    const reviewed = { backend, key, contentId: old.id };
+    assert.deepEqual(await replicas.inspectConflict(op.id), reviewed);
+    assert.deepEqual(replicas.get(op.id), op);
+    assert.equal(await fs.readFile(path.join(c.root, backend, key), 'utf8'), 'original');
+    const result = await replicas.keepBoth(op.id, reviewed);
+    assert.equal(result.state, 'complete', JSON.stringify(result.error));
+    assert.equal(await fs.readFile(path.join(c.root, backend, key), 'utf8'), 'new invoice');
+    assert.equal(await fs.readFile(path.join(c.root, backend, result.setAside[0].key), 'utf8'), 'original');
+});
+
+test('inspection and approval both reject an externally replaced occupant', async t => {
+    const c = await setup(t);
+    const backend = 'a', key = 'receipt.jpg';
+    await c.stored.writeObject(backend, key, Buffer.from('original'));
+    const op = await c.run(c.plan(await c.put('incoming'), [{ backend, key }]));
+    const reviewed = await c.stored.replicas.inspectConflict(op.id);
+    await fs.writeFile(path.join(c.root, backend, key), 'external edit');
+    assert.equal((await c.stored.replicas.inspectConflict(op.id)).blockedBy, 'TARGET_CHANGED');
+    await assert.rejects(c.stored.replicas.keepBoth(op.id, reviewed), { code: 'CONFLICT_CHANGED' });
+    assert.deepEqual(c.stored.replicas.get(op.id), op);
+    assert.equal(await fs.readFile(path.join(c.root, backend, key), 'utf8'), 'external edit');
+});
+
+test('a different owner of the occupied key prevents keep-both', async t => {
+    const c = await setup(t);
+    const target = { backend: 'a', key: 'shared.pdf' };
+    const first = await c.run(c.plan(await c.put('first'), [target]));
+    assert.equal(first.state, 'complete');
+    const op = await c.run(c.plan(await c.put('second'), [target], { id: 'op-2', owner: 'document-2' }));
+    const conflict = await c.stored.replicas.inspectConflict(op.id);
+    assert.equal(conflict.blockedBy, 'SHARED_REPLICA');
+    await assert.rejects(c.stored.replicas.keepBoth(op.id, conflict), { code: 'CONFLICT_CHANGED' });
+    assert.equal(await fs.readFile(path.join(c.root, 'a', target.key), 'utf8'), 'first');
+});
