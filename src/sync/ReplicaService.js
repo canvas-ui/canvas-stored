@@ -330,10 +330,15 @@ export default class ReplicaService extends EventEmitter {
         this.#ingress.removeSync(entry.cacheKey);
     }
     get hasIngress() { return this.#ingress.getKeysCount() > 0; }
+    #pending(id, backend, key) {
+        const op = this.get(id);
+        return Object.assign(failure('OPERATION_PENDING', `Finish storage operation ${id} before changing this path`),
+            { statusCode: 409, operationId: id, backend, key, state: op?.state });
+    }
     assertIdleEndpoint(backend, key, { directory = false, except = null } = {}) {
         if (!directory) {
             for (const id of this.#touched.get(address({ backend, key })) || []) {
-                if (id !== except) throw failure('OPERATION_PENDING', `Finish storage operation ${id} before changing this path`);
+                if (id !== except) throw this.#pending(id, backend, key);
             }
             return;
         }
@@ -341,7 +346,7 @@ export default class ReplicaService extends EventEmitter {
         for (const value of this.#unfinished()) {
             if (value.id === except) continue;
             if ([...value.plan.replicas, ...value.outcomes, ...(value.base?.replicas || []), ...(value.plan.source ? [value.plan.source] : [])].some(matches)) {
-                throw failure('OPERATION_PENDING', `Finish storage operation ${value.id} before changing this path`);
+                throw this.#pending(value.id, backend, key);
             }
         }
     }
@@ -475,6 +480,26 @@ export default class ReplicaService extends EventEmitter {
             operations.push(clone(value));
         }
         return { operations, next: more ? operations.at(-1).seq : null, head };
+    }
+    /** Approve setting aside exactly the reviewed file. The worker checks its
+     * digest again while holding the storage mutation lock before moving it. */
+    async keepBoth(id, { backend, key, contentId }) {
+        const receipt = await this.#stored.withStorageMutation(() => {
+            const op = this.get(id);
+            if (!op) throw failure('NOT_FOUND', 'Operation not found');
+            if (op.setAside?.some(r => r.backend === backend && r.from === key && r.contentId === contentId)) return op;
+            const conflict = op.error?.conflict;
+            if (op.state !== 'blocked' || op.error?.code !== 'TARGET_CONFLICT' || !conflict
+                || conflict.backend !== backend || conflict.key !== key || conflict.contentId !== contentId) {
+                throw failure('CONFLICT_CHANGED', 'Inspect the blocked operation again before keeping both files');
+            }
+            this.#save(op, { keepBoth: conflict, state: 'pending', nextAt: 0, error: null });
+            return null;
+        });
+        if (receipt) return receipt;
+        this.#requested = true;
+        await this.drain();
+        return this.get(id);
     }
     retry(id) {
         const op = this.get(id);
@@ -612,7 +637,7 @@ export default class ReplicaService extends EventEmitter {
                 const attempts = op.attempts + 1;
                 this.#save(op, { state: transient(error) ? 'pending' : 'blocked', attempts,
                     nextAt: transient(error) ? Date.now() + backoffMs(attempts) : 0,
-                    error: { code: error.code || 'IO_ERROR', message: error.message } });
+                    keepBoth: null, error: { code: error.code || 'IO_ERROR', message: error.message, ...(error.conflict && { conflict: error.conflict }) } });
             };
             this.#save(op, { state: 'running', error: null });
             if (this.#transfers(op)) {
@@ -859,7 +884,7 @@ export default class ReplicaService extends EventEmitter {
         const split = dot > target.key.lastIndexOf('/') + 1 ? dot : target.key.length;
         const stamp = new Date().toISOString().slice(0, 10);
         let key, n = 1;
-        do { key = `${target.key.slice(0, split)} (conflict ${stamp}${n > 1 ? ` ${n}` : ''})${target.key.slice(split)}`; n++; } while (await backend.stat(key));
+        do { key = `${target.key.slice(0, split)} (conflict ${stamp}${n > 1 ? ` ${n}` : ''})${target.key.slice(split)}`; n++; } while (await backend.stat(key) || this.#touched.has(address({ backend: target.backend, key })));
         const moved = await this.#stored.renameObject(target.backend, target.key, key, { ifMatch: current.id.slice(7), origin: `replica:${op.id}` });
         if (!moved.ok) throw failure('TARGET_CHANGED', `A managed replica changed since its last verified version and could not be set aside (${moved.reason})`);
         const entry = { backend: target.backend, from: target.key, key, contentId: current.id };
@@ -939,9 +964,19 @@ export default class ReplicaService extends EventEmitter {
                 this.#assertOwnerActive(op);
                 await this.#stored.ensureDirectory(target.backend, outcome.key);
             } else {
-                const found = seen !== undefined ? seen : await this.#inspect(outcome);
+                let found = seen !== undefined ? seen : await this.#inspect(outcome);
                 if (found?.id !== op.plan.contentId) {
-                    if (found && found.id !== outcome.replaces && target.onConflict !== 'overwrite') throw failure('TARGET_CONFLICT', `Destination ${outcome.backend}:${outcome.key} contains different bytes`);
+                    if (found && found.id !== outcome.replaces && target.onConflict !== 'overwrite') {
+                        const conflict = { backend: outcome.backend, key: outcome.key, contentId: found.id };
+                        if (!op.keepBoth || address(op.keepBoth) !== address(outcome) || op.keepBoth.contentId !== found.id) {
+                            throw Object.assign(failure('TARGET_CONFLICT', `Destination ${outcome.backend}:${outcome.key} contains different bytes`), { conflict });
+                        }
+                        if (this.#otherClaims(op, outcome)) throw failure('SHARED_REPLICA', 'Another owner still needs the existing file');
+                        await staged();
+                        await this.#setAside(op, outcome, found);
+                        this.#save(op, { keepBoth: null });
+                        found = null;
+                    }
                     if (found && this.#otherClaims(op, outcome) && found.id !== op.plan.contentId) throw failure('SHARED_REPLICA', 'Another owner or pending operation still needs this byte version');
                     if (found && found.id !== outcome.expected) throw failure('TARGET_CHANGED', 'Destination changed after the plan was accepted');
                     if (!found && outcome.expected && outcome.state !== 'pending') throw failure('TARGET_CHANGED', 'A previously completed destination disappeared');

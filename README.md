@@ -887,3 +887,16 @@ Copyright (C) 2025-2026 Jozef Melich. Canvas StoreD is dual-licensed:
 Same software either way. There is no cut-down community edition. See
 [NOTICE](NOTICE) for the full position, and [CONTRIBUTING.md](CONTRIBUTING.md)
 before opening a pull request.
+
+### Inspecting a reservation and preserving both files
+
+A keyed rename blocked by an unfinished replica operation throws
+`OPERATION_PENDING` (409) with `operationId`, `state`, `backend` and `key`.
+Read `stored.replicas.get(operationId)`. For a blocked `TARGET_CONFLICT`,
+`error.conflict` identifies the observed occupant by backend, key and
+contentId. After explicit approval, pass that exact object to
+`await stored.replicas.keepBoth(operationId, conflict)`. The worker checks
+the digest and other owners again, stages incoming bytes, moves the existing
+file to a free sibling key and completes the placement. Inspect `state` and
+`setAside` before proceeding. Repeating an acknowledged request returns its
+receipt. A changed conflict requires fresh review.

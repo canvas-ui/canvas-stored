@@ -210,3 +210,25 @@ test('a content store bucket and a bucket without deletes are not mirror targets
     assert.equal(c.stored.getBackendCapabilities('blobs').trash, false);
     assert.equal(c.stored.getBackendCapabilities('home').trash, true);
 });
+
+test('a reserved file reports its operation and keeps both reviewed versions once', async t => {
+    const { stored, root, put, run } = await setup(t);
+    const key = 'Bills/invoice.pdf', backend = 'home';
+    const old = await stored.writeObject(backend, key, Buffer.from('old invoice'));
+    const incoming = await put('new invoice');
+    const blocked = await run(incoming, [{ backend, key }]);
+    const conflict = { backend, key, contentId: old.id };
+    assert.deepEqual(blocked.error.conflict, conflict);
+    await assert.rejects(stored.renameObject(backend, key, 'out.pdf'),
+        { code: 'OPERATION_PENDING', statusCode: 409, operationId: blocked.id, state: 'blocked', backend, key });
+    await assert.rejects(stored.replicas.keepBoth(blocked.id, { ...conflict, contentId: incoming.id }), { code: 'CONFLICT_CHANGED' });
+    const result = await stored.replicas.keepBoth(blocked.id, conflict);
+    assert.equal(result.state, 'complete', JSON.stringify(result.error));
+    assert.deepEqual(await stored.replicas.keepBoth(blocked.id, conflict), result);
+    assert.equal(result.setAside.length, 1);
+    const saved = result.setAside[0].key;
+    for (const [file, body, id] of [[key, 'new invoice', incoming.id], [saved, 'old invoice', old.id]]) {
+        assert.equal(await fs.readFile(path.join(root, backend, file), 'utf8'), body);
+        assert.equal((await stored.stat(backend + ':' + file)).id, id);
+    }
+});
