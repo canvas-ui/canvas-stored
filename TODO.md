@@ -270,17 +270,18 @@ See [the physical replication contract](src/sync/REPLICAS.md) and
   outage. Report pinned/staged/retained space, expose actionable low-space
   status, and apply quotas/backpressure without evicting the last verified or
   recovery copy. General cache size/LRU policy remains in the backlog below.
-- [ ] **Replace cacache in the blob store and the staging cache.** Both stores
-  now free a key's bytes on delete through key lists kept beside the content
-  (`src/cache/references.js`), which works around cacache having no reverse
-  index. A blob store wants plain files at `<aa>/<bb>/<sha256>`, the layout of
-  a CAS bucket, where a delete is an unlink and there is no index to walk. The
-  staging cache wants one file per key, hard-linked when two keys share
-  content, so the filesystem counts the references. Either removes the lists,
-  the collection pass and the per-read rehash.
+- [ ] **Remove the cacache conversion.** `backends/cas/adopt-cacache.js` and
+  `cache/adopt-cacache.js` convert a store that cacache wrote when it is
+  opened. Delete both, with their tests, once every deployed workspace has
+  been started on this version.
+- [ ] **Flush the directory after a rename.** A blob is flushed before it is
+  renamed into place, but the directory entry is not. A power loss right after
+  a write can lose the name (the bytes are then re-uploaded or re-read from
+  another copy). Decide per filesystem whether an fsync of the directory is
+  worth one more call per write.
 - [ ] **Let propagated deletions use a remote's own trash.** `removeToTrash`
   (a document deleted in the workspace, on a backend that accepts propagated
-  deletions) refuses every driver but `file` and `cacache`, because it keeps
+  deletions) refuses every driver but `file` and `cas`, because it keeps
   the recovery copy in the local cache. A remote that reports `recoverable`
   can take the same request through `trashFile`, without a download.
 - [ ] **Run policy placements side by side.** Copy-only transfers to remotes
@@ -554,9 +555,9 @@ pull-through cache below.
 
 Found 2026-10-07 while pushing a 1.1 GB video through canvas-fuse. An
 object `PUT` (`Stored.writeObject`, `src/index.js`) spools the body
-into a plain temp file, `<backend root>/.stored-tmp/<ts>-<uuid>` (not
-cacache), hashes it in one pass, then publishes it through the backend.
-The new replica workflow also pins immutable bytes in cacache; those pins
+into a plain temp file in the backend's `tempDir`
+(`<root>/.stored-tmp/` for folders, `<root>/.tmp/` for the content store), hashes it in one pass, then publishes it through the backend.
+The new replica workflow also pins immutable bytes in the working cache; those pins
 have their own lifecycle and do not replace plain spool cleanup.
 Every handled failure path (client disconnect, sha256
 mismatch, `If-Match` failure, disk/driver error) removes the temp in a
@@ -606,11 +607,11 @@ more thing that never gets collected.
 
 ## P2 — cache policy / pull-through cache for remote objects
 
-cacache has no size cap and no LRU; both are ours to build.
+The working cache has no size cap and no LRU.
 
 - Store-level `cache: { maxSize, maxObjectSize, policy: 'lru' }`, per-backend
   override.
-- cacache's index `time` is **insert** time — real LRU needs an atime we track.
+- An entry's `time` is its **write** time — real LRU needs an atime we track.
   LMDB is already open; a `cache:atime` map touched on hit is a few lines.
 - Evict on a high/low watermark (cross `maxSize` → evict oldest down to ~80%),
   debounced after cache writes, plus a periodic sweep. `listStream()` already

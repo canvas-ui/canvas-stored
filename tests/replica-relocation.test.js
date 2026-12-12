@@ -15,7 +15,7 @@ async function setup(t, { s3 = {} } = {}) {
     const stored = new Stored({ root: path.join(root, 'state'), checksums: ['sha256'], retention: { days: 30 }, replication: { autoStart: false } });
     stored.on('error', () => {});
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('home', { driver: 'file', root: path.join(root, 'home'), watch: false });
     stored.addBackend('bucket', { driver: 's3', bucket: 'files', prefix: 'ws', client, scanOnStart: false, ...s3 });
     let reads = 0;

@@ -30,7 +30,7 @@ describe('Transfer (copy / move)', async () => {
         stored.addBackend('fs:b', { driver: 'file', root: B });
         // Not a filesystem — forces the streaming transfer path even though a
         // plain rename would do for two dirs on one disk.
-        stored.addBackend('blob:store', { driver: 'cacache', root: BLOBS });
+        stored.addBackend('blob:store', { driver: 'cas', root: BLOBS });
         stored.addBackend('http:cdn', { driver: 'http', baseUrl: 'https://cdn.example/' });
     });
 
@@ -286,7 +286,7 @@ describe('Remote backends', async () => {
 
     after(async () => {
         await stored.stop();
-        // Cache-on-read is fire-and-forget (see #read), so a cacache write can
+        // Cache-on-read is fire-and-forget (see #read), so a cache write can
         // still land while we tear down — retry rather than fail the suite on
         // an ENOTEMPTY race that says nothing about the code under test.
         for (let attempt = 0; attempt < 5; attempt += 1) {

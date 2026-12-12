@@ -28,7 +28,7 @@ async function setup(t, { drive: config = {}, retention = { days: 30 } } = {}) {
     const stored = new Stored({ root: path.join(root, 'state'), checksums: ['sha256'], retention, replication: { autoStart: false } });
     stored.on('error', () => {});
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     const backend = stored.addBackend('drive', { driver: 'gdrive', ...CREDS, fetch, ...config });
     assert.equal(await backend.watch(), true);
     const events = [];

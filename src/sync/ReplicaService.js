@@ -21,11 +21,6 @@ const transient = error => error.retryable || ['ECONNRESET', 'ECONNREFUSED', 'ET
 const TRANSFERS = 8;
 // How long a remote backend that just answered counts as reachable.
 const ALIVE_MS = 10_000;
-// The SHA-256 (hex) a cache entry is addressed by, when it is keyed by one.
-const sha256Of = integrity => {
-    const digest = /(?:^|\s)sha256-([A-Za-z0-9+/=]+)/.exec(integrity || '');
-    return digest ? Buffer.from(digest[1], 'base64').toString('hex') : null;
-};
 const safeKey = key => typeof key === 'string' && key.length > 0 && !key.includes('\0')
     && !key.includes('\\') && !key.startsWith('/') && !/^[A-Za-z]:/.test(key)
     && key.split('/').every(part => part && part !== '.' && part !== '..');
@@ -233,7 +228,7 @@ export default class ReplicaService extends EventEmitter {
         const recoverable = Boolean(this.#stored.retention && (driver === 'file' || backend?.recoverable === true));
         return {
             available: Boolean(backend),
-            create: Boolean(backend?.canWrite && (driver === 'cacache' || typeof backend.createFrom === 'function')),
+            create: Boolean(backend?.canWrite && (driver === 'cas' || typeof backend.createFrom === 'function')),
             retire: Boolean(recoverable && backend.canDelete),
             directories: Boolean(driver === 'file' && backend?.canWrite),
             // A remote replaces a copy by trashing the old one first.
@@ -266,7 +261,7 @@ export default class ReplicaService extends EventEmitter {
         if (plan.source && (!plan.source.backend || !safeKey(plan.source.key))) throw failure('INVALID_KEY', 'Invalid source');
         if (plan.replicas.some(r => r.kind !== 'directory') && !/^sha256:[a-f0-9]{64}$/.test(plan.contentId || '')) throw failure('INVALID_PLAN', 'File replicas require a SHA-256 content identity');
         for (const r of plan.release || []) {
-            if (!r.backend || !safeKey(r.key) || this.#stored.getBackend(r.backend)?.config.driver !== 'cacache') throw failure('INVALID_PLAN', 'Only managed blob staging can be released');
+            if (!r.backend || !safeKey(r.key) || this.#stored.getBackend(r.backend)?.config.driver !== 'cas') throw failure('INVALID_PLAN', 'Only managed blob staging can be released');
             if (r.contentId && !/^sha256:[a-f0-9]{64}$/.test(r.contentId)) throw failure('INVALID_PLAN', 'Invalid staging content identity');
         }
         return plan;
@@ -416,7 +411,9 @@ export default class ReplicaService extends EventEmitter {
         for (const replica of owner?.replicas || []) {
             // Copy-only targets no longer in the current plan are historical
             // exports, not a continuing promise to overwrite external edits.
-            if (replica.mirror === false) continue;
+            // A content store has no external edits: a blob gone from it is
+            // always a difference.
+            if (replica.mirror === false && !this.#stored.getBackend(replica.backend)?.contentAddressed) continue;
             const current = await this.#observed(replica);
             if (!current || (replica.kind !== 'directory' && current.id !== replica.contentId)) {
                 differences.push({ backend: replica.backend, key: replica.key, reason: current ? 'changed' : 'missing' });
@@ -776,22 +773,17 @@ export default class ReplicaService extends EventEmitter {
         const stageKey = `replica-operation:${op.id}`;
         const expected = (op.plan.contentId || op.base?.contentId)?.slice(7);
         const cache = this.#stored.cache;
-        const digest = async info => {
-            const addressed = sha256Of(info.integrity);
-            if (addressed) return addressed;
-            const hash = createHash('sha256');
-            for await (const chunk of cache.getStream(stageKey)) hash.update(chunk);
-            return hash.digest('hex');
-        };
+        // The hash the cache computed as the bytes came in.
+        const digest = info => info?.sha256;
         let info = await cache.getInfo(stageKey);
         if (info) {
-            if (await digest(info) !== expected) throw failure('STAGING_CORRUPT', 'Recovery content failed verification');
+            if (digest(info) !== expected) throw failure('STAGING_CORRUPT', 'Recovery content failed verification');
             this.#save(op, { stageKey });
             return info;
         }
         const entered = async wrong => {
             info = await cache.getInfo(stageKey);
-            if (await digest(info) !== expected) { await cache.delete(stageKey); throw wrong; }
+            if (digest(info) !== expected) { await cache.delete(stageKey); throw wrong; }
             this.#save(op, { stageKey, phase: 'place' });
             return info;
         };
@@ -959,7 +951,7 @@ export default class ReplicaService extends EventEmitter {
                     if (relocated) row = relocated.row;
                     else {
                         const { path: source } = await staged();
-                        const res = backend.config.driver === 'cacache'
+                        const res = backend.config.driver === 'cas'
                             ? await this.#stored.put(source, { backends: [outcome.backend], key: outcome.key, origin })
                             : backend.type === 'remote' ? await this.#upload(backend, outcome, source, found, op)
                                 : await this.#stored.writeObject(outcome.backend, outcome.key, source, {

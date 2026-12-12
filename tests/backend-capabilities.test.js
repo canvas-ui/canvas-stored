@@ -7,7 +7,7 @@ import FileBackend from '../src/backends/file/index.js';
 for (const [driver, paths, upload, mutableContainers] of [
     ['file', true, true, true], ['gdrive', true, true, true],
     ['s3', true, true, false], ['canvas', true, false, false],
-    ['cacache', false, false, false], ['http', false, false, false],
+    ['cas', false, false, false], ['http', false, false, false],
     ['unknown', false, false, false],
 ]) {
     test(`${driver} declares path features without opening storage or needing credentials`, () => {

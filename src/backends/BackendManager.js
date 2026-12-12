@@ -1,6 +1,6 @@
 import Debug from 'debug';
 import FileBackend from './file/index.js';
-import CacacheBackend from './cacache/index.js';
+import CasBackend from './cas/index.js';
 import S3Backend from './s3/index.js';
 import HttpBackend from './http/index.js';
 import GdriveBackend from './gdrive/index.js';
@@ -16,7 +16,7 @@ const debug = Debug('stored:backends');
 // canvas-server over the objects protocol (docs/sync-protocol.md); `share` is a
 // folder on another machine whose ShareSource dials in. Non-blob connectors (mail/git/…) are NOT stored drivers;
 // they live in separate workspace services and only use stored to persist blobs.
-const DRIVERS = { file: FileBackend, cacache: CacacheBackend, s3: S3Backend, http: HttpBackend, gdrive: GdriveBackend, canvas: CanvasBackend, share: ShareBackend };
+const DRIVERS = { file: FileBackend, cas: CasBackend, s3: S3Backend, http: HttpBackend, gdrive: GdriveBackend, canvas: CanvasBackend, share: ShareBackend };
 
 export default class BackendManager {
     #backends = new Map();

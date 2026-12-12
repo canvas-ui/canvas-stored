@@ -11,7 +11,7 @@ async function setup(t) {
     const open = () => {
         const s = new Stored({ root: path.join(root, 'state'), retention: { days: 30 }, replication: { autoStart: false } });
         s.on('error', () => {});
-        s.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+        s.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
         for (const backend of ['a', 'b']) s.addBackend(backend, { driver: 'file', root: path.join(root, backend), watch: false });
         return s;
     };
@@ -283,19 +283,6 @@ test('retained and quarantined versions survive writes through an already open i
     const item = (await c.stored.listTrash('a')).items[0];
     assert.ok((await c.stored.restoreTrash('a', item.id)).ok);
     assert.equal(await fs.readFile(path.join(c.root, 'a/live'), 'utf8'), 'new version');
-});
-
-test('bytes stay while another key shares them and leave the disk with the final release', async t => {
-    const c = await setup(t), backend = c.stored.getBackend('data');
-    await backend.put('first', Buffer.from('same'));
-    await backend.put('second', Buffer.from('same'));
-    const { file } = await backend.contentFile('second');
-    await backend.delete('first'); await backend.collectGarbage();
-    assert.equal((await backend.get('second')).toString(), 'same');
-    await backend.delete('second');
-    await assert.rejects(fs.stat(file), { code: 'ENOENT' });
-    assert.equal((await backend.collectGarbage()).reclaimedCount, 0);
-    assert.equal(await backend.stat('second'), null);
 });
 
 test('workspace removal holds pause queued replica work and retired owner IDs can be reused safely', async t => {

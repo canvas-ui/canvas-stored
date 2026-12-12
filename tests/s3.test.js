@@ -162,10 +162,10 @@ test('objects Stored placed on an S3 path are known to the next scan from the li
     const client = new FakeS3();
     const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client });
-    const upload = await stored.put(Buffer.from('copied'), { backends: ['data'], key: 'staged' });
-    stored.replicas.submit({ id: 'copy', owner: 'doc:1', contentId: upload.id, source: { backend: 'data', key: 'staged' },
+    const upload = await stored.put(Buffer.from('copied'), { backends: ['data'] });
+    stored.replicas.submit({ id: 'copy', owner: 'doc:1', contentId: upload.id, source: { backend: 'data', key: upload.key },
         replicas: [{ backend: 's3:test', key: 'Reports/copied.txt', mirror: false }] });
     await stored.replicas.drain();
     assert.equal(stored.replicas.get('copy').state, 'complete');
@@ -203,23 +203,23 @@ test('Stored S3 filing verifies every target, keeps staging on failure and recov
     const client = new FakeS3();
     const open = () => {
         const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
-        stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+        stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
         stored.addBackend('s3:test', { driver: 's3', bucket: 'test', client });
         return stored;
     };
     let stored = open(); t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    const upload = await stored.put(Buffer.from('accounting'), { backends: ['data'], key: 'upload' });
+    const upload = await stored.put(Buffer.from('accounting'), { backends: ['data'] });
     client.failKey = 'backup/invoice.txt';
-    stored.replicas.submit({ id: 's3-recovery', owner: 'doc:1', contentId: upload.id, source: { backend: 'data', key: 'upload' },
-        replicas: ['primary/invoice.txt', 'backup/invoice.txt'].map(key => ({ backend: 's3:test', key, mirror: false })), release: [{ backend: 'data', key: 'upload' }] });
+    stored.replicas.submit({ id: 's3-recovery', owner: 'doc:1', contentId: upload.id, source: { backend: 'data', key: upload.key },
+        replicas: ['primary/invoice.txt', 'backup/invoice.txt'].map(key => ({ backend: 's3:test', key, mirror: false })), release: [{ backend: 'data', key: upload.key }] });
     await stored.replicas.drain();
     assert.equal(stored.replicas.get('s3-recovery').state, 'blocked');
-    assert.equal((await stored.getBackend('data').get('upload')).toString(), 'accounting');
+    assert.equal((await stored.getBackend('data').get(upload.key)).toString(), 'accounting');
     assert.equal(client.objects.get('primary/invoice.txt').data.toString(), 'accounting');
     await stored.stop(); stored = open(); client.failKey = null;
     await stored.replicas.retry('s3-recovery');
     assert.equal(stored.replicas.get('s3-recovery').state, 'complete');
-    assert.equal(await stored.getBackend('data').get('upload'), null);
+    assert.equal(await stored.getBackend('data').get(upload.key), null);
     assert.equal(client.objects.get('backup/invoice.txt').data.toString(), 'accounting');
     assert.throws(() => stored.replicas.submit({ id: 'unsafe', owner: 'doc:2', contentId: upload.id, replicas: [{ backend: 's3:test', key: 'mirror' }] }), { code: 'UNSUPPORTED_RETIRE' });
 });
@@ -345,7 +345,7 @@ test('Stored uploads a blob to its local store and a remote blob prefix; a scan 
     const client = new FakeS3();
     const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client, mode: 'cas', permanentDelete: true });
     const sum = hash('ledger');
     const remoteKey = `${sum.slice(0, 2)}/${sum.slice(2, 4)}/${sum}`;
@@ -390,7 +390,7 @@ test('Stored uploads to a content store side by side, two requests each, and blo
     };
     const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client, mode: 'cas' });
     await stored.getBackend('s3:test').verifyWrites();
     client.calls.length = 0;
@@ -443,7 +443,7 @@ test('Stored uploads to chosen S3 paths side by side, outside the write lock, an
     };
     const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client });
     await stored.getBackend('s3:test').verifyWrites();
     await stored.getBackend('s3:test').verifyRoot();
@@ -489,7 +489,7 @@ test('forgetting a removed backend cancels work that targets it and owners stop 
     const client = new FakeS3();
     const stored = new Stored({ root, checksums: ['sha256'], replication: { autoStart: false } });
     t.after(async () => { await stored.stop(); await fs.rm(root, { recursive: true, force: true }); });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('s3:test', { driver: 's3', bucket: 'test', prefix: 'scope', client, mode: 'cas' });
     const done = await stored.put(Buffer.from('uploaded'), { backends: ['data', 's3:test'] });
     await stored.replicas.drain();

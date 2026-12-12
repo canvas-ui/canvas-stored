@@ -10,7 +10,7 @@ import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import Debug from 'debug';
 import Cache from './cache/index.js';
-import { blobKey } from './cache/references.js';
+import { blobKey } from './utils/blob-key.js';
 import BackendManager from './backends/BackendManager.js';
 export { getBackendCapabilities } from './backends/BackendManager.js';
 import Index from './index/index.js';
@@ -979,6 +979,42 @@ export default class Stored extends EventEmitter2 {
         }
     }
 
+    /**
+     * Take a blob out of a content store during maintenance: `unreferenced`
+     * (no document names it) or `damaged` (its bytes no longer match its
+     * name). An unreferenced blob is deleted: the index is the authority on
+     * what the store holds. A damaged one is deleted too, unless `keep` is
+     * set and there is a retention window: its bytes then stay in the
+     * backend's trash until the window ends.
+     * Consumers get `object:unlink` with origin `maintenance:<reason>` when
+     * the blob was indexed.
+     */
+    discardBlob(backendName, key, { reason, keep = false } = {}) {
+        if (!['unreferenced', 'damaged'].includes(reason)) throw new TypeError("discardBlob: reason must be 'unreferenced' or 'damaged'");
+        return this.withStorageMutation(async () => {
+            const backend = this.#backends.get(backendName);
+            if (!backend?.contentAddressed) return { ok: false, reason: 'not-a-content-store', backend: backendName };
+            const held = await backend.contentFile(key);
+            if (!held) return { ok: false, reason: 'not-found', key };
+            const item = keep && reason === 'damaged' ? await this.#trash.capture(backendName, key, held) : null;
+            try {
+                if (this.#index.get(`${backendName}:${key}`)) {
+                    const removed = await this.removeObject(backendName, key, { origin: `maintenance:${reason}`, trashItem: item });
+                    if (!removed.ok) throw Object.assign(new Error(removed.reason), { code: removed.reason });
+                } else {
+                    await backend.delete(key);
+                    this.#trash.finish(item);
+                }
+            } catch (error) {
+                if (item) await this.#trash.release(item);
+                // A transfer is reading or writing this blob right now.
+                return { ok: false, reason: error.code === 'OPERATION_PENDING' ? 'busy' : error.code || error.message, key };
+            }
+            if (item) this.#scheduleSweep();
+            return { ok: true, key, size: held.size, trashId: item?.id ?? null };
+        }, 'discardBlob');
+    }
+
     /** The trash entry for an object about to be removed from a remote that
      * keeps its own trash (`recoverable`): the backend holds the bytes, the
      * entry records what they were and where they came from. Null without a
@@ -1750,7 +1786,7 @@ export default class Stored extends EventEmitter2 {
             if (!backend) return { ok: false, reason: 'unknown-backend', backend: name };
             if (!backend.canWrite) return { ok: false, reason: 'read-only-target', backend: name };
             // A content store names every object by its checksum.
-            const destKey = backend.capabilities.blobs ? this.#generateKey(meta.checksums) : chosenKey;
+            const destKey = backend.capabilities.blobs || backend.contentAddressed ? this.#generateKey(meta.checksums) : chosenKey;
             if (name === sourceLocation.backend && destKey === sourceLocation.key) continue;
             // Already recorded there — but only skip if the bytes are REALLY
             // there. An index that outlived its file (deleted behind our back,
@@ -2017,7 +2053,7 @@ export default class Stored extends EventEmitter2 {
                     const source = await sourceBackend.get(sourceLocation.key, { stream: true });
                     if (!source || `sha256:${(await checksumStream(Buffer.isBuffer(source) ? Readable.from([source]) : source)).sha256}` !== id) return { ok: false, reason: 'source-changed' };
                     this.#replicas.moveIngress(sourceLocation.backend, sourceLocation.key, newLocation.backend, newLocation.key);
-                    const result = sourceBackend.config.driver === 'cacache'
+                    const result = sourceBackend.config.driver === 'cas'
                         ? await this.deleteByUrl(`stored://${sourceLocation.backend}/${sourceLocation.key}`)
                         : (this.#retention && sourceBackend.config.driver === 'file')
                             ? await this.removeObject(sourceLocation.backend, sourceLocation.key, { ifMatch: id.slice(7), origin, [MOVE_SOURCE]: true })
@@ -2258,7 +2294,7 @@ export default class Stored extends EventEmitter2 {
         const data = isBuffer(blob) ? blob : Buffer.from(blob);
         const checksums = checksumBuffer(data, this.#config.checksums);
         const id = formatId(checksums, this.#config.primaryChecksum);
-        const finalKey = key || this.#generateKey(checksums);
+        const finalKey = this.#keyFor(targets, key, checksums);
         const mimeType = mimeHint || await detectMimeType(data);
 
         const extracted = await this.#maybeExtract({ data }, mimeType, finalKey);
@@ -2283,7 +2319,7 @@ export default class Stored extends EventEmitter2 {
         try {
             const { checksums, size, head } = await this.#hashToFile(source, tempPath);
             const id = formatId(checksums, this.#config.primaryChecksum);
-            const finalKey = key || this.#generateKey(checksums);
+            const finalKey = this.#keyFor(targets, key, checksums);
             const mimeType = mimeHint || await detectMimeFromHead(head, finalKey);
 
             // Extract from the whole temp file (head=4KB is too small for EXIF),
@@ -2299,7 +2335,7 @@ export default class Stored extends EventEmitter2 {
 
     // Upload directly to the managed blob store. Hash and sniff in-flight;
     // extraction and additional destinations read the completed immutable blob.
-    // Cacache owns the only temporary payload and atomically publishes it.
+    // The store owns the only temporary payload and publishes it by rename.
     async #ingestBlobStream(source, targets, target, key, mimeHint, options) {
         const hashes = this.#config.checksums.map(algo => ({ algo, hash: crypto.createHash(algo) }));
         const checksums = {};
@@ -2322,16 +2358,17 @@ export default class Stored extends EventEmitter2 {
         const sink = target?.backend || this.#cache;
         const { file, size } = await sink.ingestStream(measured(), async content => {
             id = formatId(checksums, this.#config.primaryChecksum);
-            finalKey = key || this.#generateKey(checksums);
+            finalKey = this.#keyFor(targets, key, checksums);
             mimeType = mimeHint || await detectMimeFromHead(Buffer.concat(headChunks), finalKey);
             extracted = await this.#maybeExtract({ file: content.file }, mimeType, finalKey);
-            return target ? finalKey : { key: id, metadata: { key: finalKey, checksums, size: content.size, mimeType } };
+            return target ? this.#generateKey(checksums) : { key: id, metadata: { key: finalKey, checksums, size: content.size, mimeType } };
         });
         const rest = targets.filter(t => t !== target);
         const { locations, remoteTargets } = await this.#commit(rest, finalKey, id, { file, cached: !target }, { checksums, size, mimeType }, options);
         if (target) {
-            const stat = await target.backend.stat(finalKey);
-            const location = this.#buildLocation(target.name, finalKey, true, { size, mtime: stat.modified });
+            const blob = this.#generateKey(checksums);
+            const stat = await target.backend.stat(blob);
+            const location = this.#buildLocation(target.name, blob, true, { size, mtime: stat.modified });
             locations.splice(targets.indexOf(target), 0, location);
         }
         return { id, finalKey, checksums, size, mimeType, locations, remoteTargets, extracted };
@@ -2351,17 +2388,18 @@ export default class Stored extends EventEmitter2 {
             ? { checksums: Object.fromEntries(this.#config.checksums.map(algo => [algo, options.checksums[algo]])), size: (await fsp.stat(file)).size, head: await readHead(file) }
             : await this.#hashFile(file);
         const id = formatId(checksums, this.#config.primaryChecksum);
-        const finalKey = key || this.#generateKey(checksums);
+        const finalKey = this.#keyFor(targets, key, checksums);
         const mimeType = mimeHint || await detectMimeFromHead(head, finalKey);
         let extracted;
         const adopted = await target.backend.adoptFile(file, { sha256: checksums.sha256, size }, async content => {
             extracted = await this.#maybeExtract({ file: content.file }, mimeType, finalKey);
-            return finalKey;
+            return this.#generateKey(checksums);
         });
         const rest = targets.filter(t => t !== target);
         const { locations, remoteTargets } = await this.#commit(rest, finalKey, id, { file: adopted.file, cached: false }, { checksums, size, mimeType }, options);
-        const stat = await target.backend.stat(finalKey);
-        locations.splice(targets.indexOf(target), 0, this.#buildLocation(target.name, finalKey, true, { size, mtime: stat.modified }));
+        const blob = this.#generateKey(checksums);
+        const stat = await target.backend.stat(blob);
+        locations.splice(targets.indexOf(target), 0, this.#buildLocation(target.name, blob, true, { size, mtime: stat.modified }));
         return { id, finalKey, checksums, size, mimeType, locations, remoteTargets, extracted };
     }
 
@@ -2431,7 +2469,7 @@ export default class Stored extends EventEmitter2 {
             // A target may carry its own key: conflict resolution can rename per
             // backend (`photo.jpg` is free on one, taken on another). `put()`
             // targets never do, so they all land on `finalKey`.
-            const targetKey = key || finalKey;
+            const targetKey = backend.contentAddressed ? this.#generateKey(meta.checksums) : key || finalKey;
             if (backend.type === 'local') {
                 if (overwrite) await this.#retain(name, targetKey, this.#index.get(`${name}:${targetKey}`));
                 if (source.data) await backend.put(targetKey, source.data);
@@ -2526,6 +2564,14 @@ export default class Stored extends EventEmitter2 {
     }
 
     #generateKey(checksums) { return blobKey(checksums[this.#config.primaryChecksum]); }
+
+    // The key a write is known by. A content store names every object by its
+    // checksum, so a write that only goes to content stores has that key; a
+    // chosen name applies to the targets that keep names.
+    #keyFor(targets, key, checksums) {
+        const named = targets.some(({ backend }) => !backend.contentAddressed && !backend.capabilities.blobs);
+        return key && named ? key : this.#generateKey(checksums);
+    }
 
     #buildLocation(backendName, key, synced, extra = {}) {
         const backend = this.#backends.get(backendName);
@@ -2827,3 +2873,5 @@ export default class Stored extends EventEmitter2 {
 
 export { Mirror, JobQueue, Ledger, BackendManager, Index };
 export { default as ShareSource, filesystemIdentity } from './backends/share/source.js';
+export { default as Cache } from './cache/index.js';
+export { blobKey, blobHash } from './utils/blob-key.js';

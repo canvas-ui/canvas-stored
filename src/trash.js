@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
@@ -31,7 +32,7 @@ export default class BackendTrash {
         if (!backend?.canDelete || backend.config.readOnly || backend.config.removalPolicy?.acceptPropagatedDeletions !== true) return { ok: false, reason: 'protected-backend' };
         // Remote drivers must implement conditional removal before joining this
         // executor. A stale listing is never authority to erase a newer object.
-        if (!['file', 'cacache'].includes(backend.config.driver)) return { ok: false, reason: 'conditional-removal-unsupported' };
+        if (!['file', 'cas'].includes(backend.config.driver)) return { ok: false, reason: 'conditional-removal-unsupported' };
         if (backend.config.driver === 'file' && !this.days) return { ok: false, reason: 'file-recovery-unavailable' };
         const digest = crypto.createHash('sha256').update(operationId).digest('hex');
         const id = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
@@ -61,6 +62,25 @@ export default class BackendTrash {
         if (!result.ok) return result;
         this.finish(item);
         return { ...result, trashId: id };
+    }
+    /**
+     * Keep the bytes of a damaged content-store blob (they no longer match
+     * its name) that maintenance is about to drop. `held` is the driver's
+     * contentFile(). The entry records the hash of the bytes that are kept
+     * and expires with the retention window. Null without one.
+     */
+    async capture(backendName, key, held) {
+        if (!this.days) return null;
+        const id = crypto.randomUUID(), cacheKey = `trash:${id}`;
+        const info = await this.stored.cache.ingestStream(createReadStream(held.file), () => ({ key: cacheKey, metadata: { trashId: id } }));
+        const item = { id, backend: backendName, key, type: 'file', sha256: info.sha256, size: info.size, mimeType: null, mtime: null,
+            reason: 'damaged', deletedAt: Date.now(), state: 'pending', cacheKey };
+        this.db.putSync(`item:${id}`, item);
+        return item;
+    }
+    async release(item) {
+        await this.stored.cache.delete(item.cacheKey);
+        this.db.removeSync(`item:${item.id}`);
     }
     quarantine(item) {
         item.quarantined = true;
@@ -140,6 +160,8 @@ export default class BackendTrash {
         const item = await this.get(backendName, id);
         if (!item) return { ok: false, reason: 'not-found', id };
         if (item.state === 'discarding') return { ok: false, reason: 'deletion-pending', id };
+        // Its bytes are not the content its key names; there is nothing to put back.
+        if (item.reason === 'damaged') return { ok: false, reason: 'damaged-content', id };
         await this.stored.getBackend(backendName).validateTrashTarget?.(item.key);
         const result = item.cacheKey
             ? await this.restorePinned(item, origin)
@@ -164,7 +186,7 @@ export default class BackendTrash {
         const hash = crypto.createHash('sha256');
         for await (const chunk of this.stored.cache.getStream(item.cacheKey)) hash.update(chunk);
         if (hash.digest('hex') !== item.sha256) return { ok: false, reason: 'recovery-content-changed' };
-        if (backend.config.driver === 'cacache') {
+        if (backend.config.driver === 'cas') {
             // Stored's physical mutation lock covers this check and put. The
             // managed blob store has no external writers.
             if (await backend.stat(item.key)) return { ok: false, reason: 'precondition-failed' };
@@ -213,6 +235,7 @@ export default class BackendTrash {
                 if (!backend) continue;
                 await backend.dropTrashedDirectory(value.id);
             }
+            if (value.cacheKey) await this.stored.cache.delete(value.cacheKey);
             this.db.removeSync(key);
         }
     }

@@ -39,14 +39,14 @@ test('an unavailable destination backlog performs no unchanged journal writes an
 
 test('an unchanged recovery error is persisted once, then recovery finishes when the backend returns', async t => {
     const { stored, root, pending } = await setup(t);
-    const sourceConfig = { driver: 'cacache', root: path.join(root, 'source') };
+    const sourceConfig = { driver: 'cas', root: path.join(root, 'source') };
     stored.addBackend('source', sourceConfig);
     stored.addBackend('target', { driver: 'file', root: path.join(root, 'target'), watch: false });
     const file = await stored.put(Buffer.from('recoverable bytes'), { backends: ['source'] });
     await stored.copy(file.id, { from: `stored://source/${file.key}`, to: 'target', key: 'photo.jpg' });
     pending.putSync(file.id, [{ sourceLocation: { backend: 'source', key: file.key }, target: 'target', destKey: 'photo.jpg' }]);
     // Keep the acknowledged target in the index, but make source retirement unavailable.
-    stored.removeBackend('source');
+    await stored.removeBackend('source');
     const prototype = Object.getPrototypeOf(pending);
     const original = prototype.putSync;
     let writes = 0;

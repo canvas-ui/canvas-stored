@@ -4,43 +4,87 @@
 
 # StoreD
 
-## Managed blob uploads and maintenance
+## Content store and working cache
 
-Stream/path uploads through `put()` with a cacache destination (or only remote
-destinations, using the transient cache) write directly through cacache's atomic
-content writer. Checksums and MIME sniffing run during
-that stream; extraction reads the completed blob. There is no separate Stored
-staging copy. Cacache still uses its own temporary file until the digest is
-known, then publishes it under the content hash. Additional destinations require
-their own copies; keyed filesystem edits and transfers retain their staging and
-precondition checks.
+Two stores keep bytes on local disk. Neither has an index beside its files, and
+neither depends on a storage library: both are plain directories that `ls`,
+`rsync` and a backup tool read as they are.
 
-Deleting a key of the managed backend or of the transient cache removes its
-bytes from disk in the same call, unless another key of that store names the
-same content. A content file is held by its own key (the blob key
-`<aa>/<bb>/<sha256>`) while that key exists, and by every other key listed
-for it in `refs-v1/` beside `content-v2/`; a blob store, where every key is
-a blob key, keeps no lists. A list is written before the index entry it
-stands for, so an interrupted write can leave bytes behind but never removes
-bytes a key still names. A store that has no lists yet writes them from its
-index before its first delete, which reads the whole index once. Both stores
-address content by SHA-256 only.
+### Content store (`cas` driver)
 
-`collectGarbage()` on either object is for what is left behind: content
-without any key after a crash, a damaged list, or entries with several
-digests. It walks the index, writes the lists again and removes unreferenced
-blobs without reading payloads, rewriting the index or clearing temporary
-files. It holds the live digest paths in memory and excludes writes for that
-root, so it stays explicit maintenance and runs neither on a timer nor during
-shutdown. Only one writer/maintenance owner may operate on a cache root at a
-time.
+```
+<root>/
+  aa/bb/<sha256>     one blob per file, named by the SHA-256 of its bytes
+  manifest/          written by the workspace runtime (which document is which blob)
+  .tmp/              writes in progress
+```
 
-`compact()` trims obsolete index history for each live key, preserving its newest
-digest and metadata. It neither reads blob contents nor reclaims unused blobs.
+The key of a blob is `aa/bb/<sha256>`, the same key an S3 bucket in `cas` mode
+uses, so a local store and a bucket are copies of one another. A write goes to
+`.tmp/`, is flushed, and is renamed into place: a file under `aa/bb/` is always
+complete, and the same bytes written twice are one file. Deleting a key
+unlinks its file. Reading a blob opens the file; it is not hashed again.
 
-`stored.cache.verify()` remains an explicitly requested, expensive integrity
-scrub. It reads all retained bytes and can discard corrupted content; it is
-not routine garbage collection. Preserve recovery copies before scrubbing.
+A stream or path given to `put()` with a content store among its targets is
+written once: checksums and MIME sniffing run on the way in, extraction reads
+the finished file, and the file is then renamed to its key. A finished file
+handed over with `adopt: true` is moved in by rename. Other targets get their
+own copies. A write that only reaches content stores is known by the content's
+key, whatever `key` was passed; beside a target that keeps names, the name
+applies to that target and the content store still gets the content's key.
+
+Maintenance, all on request and never on a timer:
+
+- `collectGarbage()` removes partial writes that have not been touched for a day.
+- `verify()` reads every blob and compares it with its name. A blob that does
+  not match is reported and left where it is.
+
+The driver does not know which documents use a blob, so the caller decides
+what leaves the store, and takes it out with
+`stored.discardBlob(backend, key, { reason, keep })`:
+
+- `reason: 'unreferenced'` for a blob no document names. It is deleted: the
+  index is the authority on what the store holds, and bytes nothing names
+  only accumulate.
+- `reason: 'damaged'` for one that failed `verify()`. It is deleted too, unless
+  `keep` is set and there is a retention window: the bytes then go to the
+  backend's trash (`listTrash`) and expire with the window. They cannot be
+  restored, since they are not the content the key names.
+- An indexed blob emits `object:unlink` with origin `maintenance:<reason>`.
+- `{ ok: false, reason: 'busy' }` when a transfer is using the blob.
+
+### Working cache (`stored.cache`)
+
+Bytes kept under a key the caller chooses: content waiting for an upload, the
+staged content of a replica operation, thumbnails.
+
+```
+<root>/
+  entries/<h[0:2]>/<h>.json       { key, file, sha256, size, time, metadata }   (h = SHA-256 of the key)
+  entries/<h[0:2]>/<h>.<random>   the bytes `file` names
+  .tmp/                           writes in progress
+```
+
+The record is the entry. It is replaced by one rename after its bytes are in
+place, so a reader sees the old entry or the new one. Two keys with the same
+bytes (`alias()`, `link()`) are hard links to one file, and the filesystem frees
+the bytes when the last key is removed. `link()` shares a content store's file
+the same way, without reading it.
+
+- `collectGarbage()` removes bytes no record names and old partial writes.
+- `verify()` reads every entry and removes those whose bytes are gone or differ.
+
+Both `verify()` methods return `{ verifiedCount, verifiedSize, damaged: [keys] }`,
+and both `collectGarbage()` methods `{ reclaimedCount, reclaimedSize }`.
+
+### Stores written through cacache
+
+A store that is still a [cacache](https://www.npmjs.com/package/cacache)
+directory (`content-v2/`, `index-v5/`, `refs-v1/`) is converted when it is
+opened: content files are renamed to their blob keys (the
+keys themselves do not change), cache entries are re-entered by hard link, and
+the old directories are removed. No bytes are copied, and the conversion can
+be interrupted and run again.
 
 ## File backend readiness
 
@@ -90,8 +134,8 @@ Cache-first blob storage with a content-addressable local cache, LMDB metadata i
 Used with canvas-server/synapsd to build virtual context trees over indexed data: checksum-based identity, multi-location replication, and `stored://` URLs as the canonical fetch form.
 
 ```
-put(blob)  → stream hash → local backends (hardlink/rename) + remote (cacache → SyncQueue → backend.commit)
-get(id)    → cacache → synced backend location → cache on read (buffers only)
+put(blob)  → stream hash → local backends (hardlink/rename) + remote (working cache → SyncQueue → backend.commit)
+get(id)    → working cache → synced backend location → cache on read (buffers only)
 ```
 
 Paths and streams are ingested without buffering the whole blob in memory (safe for 10GB+ files). Local-only puts never touch the cache; the cache + sync queue are used only when a remote backend is targeted.
@@ -156,7 +200,7 @@ await stored.stop();
 | driver | type | notes |
 |---|---|---|
 | `file` | local | Any directory; chokidar watch, inode-based rename matching, container (folder) ops |
-| `cacache` | local | Content-addressable blob store (managed; opaque keys) |
+| `cas` | local | Content store: one plain file per blob at `aa/bb/<sha256>` |
 | `gdrive` | remote | Google Drive folder subtree over OAuth refresh token — see below |
 | `canvas` | remote | One backend of a workspace on a canvas hub, over the objects/sync protocol — see *Sync engine* below |
 | `s3` | remote | S3-compatible bucket/prefix: reads, indexing, polling, conditional uploads, mirror target when connected as folders and files, content-addressed blobs in CAS mode |
@@ -525,7 +569,7 @@ All paths hang off a single **`root`** (default `./.stored`):
 ```
 .stored/
   index/     LMDB metadata + path index
-  cache/     cacache (content-addressable)
+  cache/     working cache (keyed files)
   data/      default root for an optional local file backend
 ```
 
@@ -533,7 +577,7 @@ All paths hang off a single **`root`** (default `./.stored`):
 |--------|---------|-------------|
 | `root` | `./.stored` | Base directory for index, cache, and data |
 | `index.path` | `<root>/index` | Override index location |
-| `cache.path` | `<root>/cache` | Override cacache location |
+| `cache.path` | `<root>/cache` | Override the working cache location |
 | `data.path` | `<root>/data` | Override local data directory |
 | `checksums` | `['sha256']` | Algorithms computed on `put` / `scan`. sha256 is mandatory (id + cache); extra algorithms are optional |
 | `primaryChecksum` | `'sha256'` | Algorithm used for content `id` (`<algo>:<hex>`) |
@@ -547,11 +591,11 @@ The constructor extends **eventemitter2** with `wildcard: true` and `delimiter: 
 | `root` | `string` | Resolved store root |
 | `paths` | `{ root, index, cache, data }` | All resolved paths |
 | `dataPath` | `string` | `<root>/data` (convenience) |
-| `cache` | `Cache` | cacache wrapper |
+| `cache` | `Cache` | Working cache |
 | `index` | `Index` | LMDB metadata store |
 | `backends` | `BackendManager` | Registered backend instances |
 
-The `cache` wrapper exposes cacache maintenance helpers directly: `stats()` (entry count + total size, streamed so large stores are never held in memory), `clear()`, `collectGarbage()`, `compact()`, `verify()`, and `list()` / `listStream()`.
+The working cache has `stats()` (entry count + total size, streamed so large stores are never held in memory), `clear()`, `collectGarbage()`, `verify()` and `listStream()`.
 
 ---
 
@@ -616,7 +660,7 @@ Canonical fetch/delete form: `stored://<backend>/<key>`. Backend names may conta
 
 | Field | Description |
 |-------|-------------|
-| `driver` | `'file'` \| `'cacache'` \| `'s3'` \| `'http'` |
+| `driver` | `'file'` \| `'cas'` \| `'s3'` \| `'http'` |
 | `watch` | Start backend watcher when true (file: chokidar) |
 | `root` | File backend root directory (required for `file`) |
 | `ignored` | chokidar ignore pattern (file backend) |
@@ -637,13 +681,13 @@ Accepts `Buffer`, `string` (content), filesystem path (`string` path readable as
 | `metadata` | `{}` | Stored as `custom` on the index entry |
 | `mimeType` | sniffed | Override the detected mime type |
 
-Flow: stream → hash (+ head peek for mime) → local backends (hardlink/rename from a same-fs temp) + remote placeholders (streamed into cacache) → index → enqueue remote sync. Returns `{ ok:false, reason }` on failure (`no-targets`, `unknown-backend`).
+Flow: stream → hash (+ head peek for mime) → local backends (hardlink/rename from a same-fs temp) + remote placeholders (streamed into the working cache) → index → enqueue remote sync. Returns `{ ok:false, reason }` on failure (`no-targets`, `unknown-backend`).
 
 Emits `put` with `{ id, key, metadata }`.
 
 #### `get(idOrKey) → Promise<Buffer \| null>` / `getStream(idOrKey) → Promise<Readable \| null>`
 
-Lookup order: path index (`backend:key`) or id → cacache → first **synced** location on a backend. On a backend buffer hit, bytes are written back to cache asynchronously.
+Lookup order: path index (`backend:key`) or id → working cache → first **synced** location on a backend. On a backend buffer hit, bytes are written back to cache asynchronously.
 
 #### `delete(idOrKey, options?) → Promise<{ ok, deleted, kept } \| { ok:false, reason:'not-found' }>`
 
@@ -726,7 +770,7 @@ Registered in `BackendManager` via `DRIVERS`:
 | Driver | Type | Status | Notes |
 |--------|------|--------|-------|
 | `file` | `local` | complete | CRUD, chokidar `watch`, `scan` |
-| `cacache` | `local` | complete | Content-addressable blob store (cacache); CRUD, no `watch`/`scan` |
+| `cas` | `local` | complete | Content store: plain files at `aa/bb/<sha256>`; no `watch`/`scan` |
 | `http` | `remote` | partial | Read-only `get` / `stat` via `fetch`; `config.baseUrl`, `headers` |
 | `s3` | `remote` | filing, mirrors (path mode), blobs | Conditional creates, content-addressed blobs, streaming reads, scan/poll, deletes, in-bucket rename and a trash prefix in path mode |
 | `gdrive` | `remote` | filing, mirrors | Resumable uploads, change feed, rename on Drive, Drive's own trash |
@@ -764,13 +808,13 @@ What it changes:
 - **`locations()` carries `remote` + `transport`**, and the location's `source` descriptor records them too (sparsely — only when remote), so a location stays self-describing after its backend is unmounted or dropped from config.
 - Liveness is unchanged and load-bearing: an unmounted share either vanishes or exposes a different `dev`, and `verifyRoot()` fails the scan with `complete:false` and **zero rows**. An absent mount is never read as an empty one.
 
-### `cacache` driver config
+### `cas` driver config
 
 ```js
-{ driver: 'cacache', root: '/path/to/blobstore' }
+{ driver: 'cas', root: '/path/to/blobstore' }
 ```
 
-Content-addressable local blob store backed by [cacache](https://www.npmjs.com/package/cacache): bytes are sha-keyed, deduped, and integrity-checked. Same key→value CRUD surface as `file` (`put`/`commit`/`get`/`delete`/`stat`/`list`), so it is a drop-in `type: 'local'` write target - bytes land synchronously on `put`, no `SyncQueue`. `config.root` is the only required field ("the data route"); `nativeUrl` is `null` (the store is internal - `stored://<backend>/<key>` is the sole address) and the store is **not** watched/scanned (a managed write target, not an external source). canvas-server wires it as the opt-in `workspace:data` backend (disabled by default).
+Local content store: one plain file per blob at `<root>/aa/bb/<sha256>` (see "Content store and working cache" above). `type: 'local'`, so bytes land synchronously on `put` with no `SyncQueue`. `config.root` is the only field. Every key is the content's own (`aa/bb/<sha256>`); another key is refused with `INVALID_KEY`. `nativeUrl` is `null` (`stored://<backend>/<key>` is the address) and the store is not watched or scanned: nothing but the driver writes to it. canvas-server registers it as `workspace:data`.
 
 ### `http` driver config
 
@@ -827,7 +871,7 @@ Wildcard: `object:*`, `file:*`, `scan:*`.
 
 ## Workspace integration
 
-canvas-server owns a `Stored` instance per workspace at `{WORKSPACE_ROOT}/.stored` (index + cacache). Workspace blobs still live under `data/`, `home/`, etc. as separate file backends. `WorkspaceStoredIndex` listens on `object:*`, builds synapsd documents with `stored://` locations, and resolves blobs via `getByUrl`. See `STORAGE-URL-SCHEME.md` at the repo root for the full URL grammar.
+canvas-server owns a `Stored` instance per workspace at `{WORKSPACE_ROOT}/.stored` (index + working cache). Workspace blobs still live under `data/`, `home/`, etc. as separate file backends. `WorkspaceStoredIndex` listens on `object:*`, builds synapsd documents with `stored://` locations, and resolves blobs via `getByUrl`. See `STORAGE-URL-SCHEME.md` at the repo root for the full URL grammar.
 
 ## Licence
 

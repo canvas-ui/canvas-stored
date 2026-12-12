@@ -49,7 +49,7 @@ test('real S3 server: signed streaming writes, Unicode listing, conflicts, polli
     await s3.poll(); const deleted = []; s3.on('file:unlink', event => deleted.push(event.key));
     await s3.delete(key); await s3.poll(); assert.deepEqual(deleted, [key]);
     stored = new Stored({ root: path.join(root, 'stored'), checksums: ['sha256'], replication: { autoStart: false } });
-    stored.addBackend('data', { driver: 'cacache', root: path.join(root, 'data') });
+    stored.addBackend('data', { driver: 'cas', root: path.join(root, 'data') });
     stored.addBackend('s3', config);
     const upload = await stored.put(Buffer.from('real accounting bytes'), { backends: ['data'], key: 'staged' });
     stored.replicas.submit({ id: 'live-replica', owner: 'live-doc', contentId: upload.id, source: { backend: 'data', key: 'staged' },
