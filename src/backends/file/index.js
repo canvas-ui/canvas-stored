@@ -1,4 +1,5 @@
 import fs from 'fs-extra';
+import { cloneFile } from '../../utils/clone-file.js';
 import { promises as fsp } from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
@@ -352,7 +353,7 @@ export default class FileBackend extends StorageBackend {
         }
         const sibling = path.join(path.dirname(dest), `${TMP_DIR}-${process.pid}-${Math.random().toString(16).slice(2)}`);
         try {
-            await fs.copyFile(tmp, sibling);
+            await cloneFile(tmp, sibling);
             const handle = await fsp.open(sibling, 'r');
             try { await handle.sync(); } finally { await handle.close(); }
             await fs.rename(sibling, dest);
@@ -387,7 +388,7 @@ export default class FileBackend extends StorageBackend {
         await fs.ensureDir(path.dirname(dest));
         const tmp = await this.#stagingPath();
         try {
-            await fs.copyFile(srcPath, tmp, fs.constants.COPYFILE_FICLONE);
+            await cloneFile(srcPath, tmp);
             await this.#finish(tmp, dest);
         } finally {
             await fs.remove(tmp).catch(() => {});
@@ -421,7 +422,7 @@ export default class FileBackend extends StorageBackend {
         }
         const sibling = path.join(path.dirname(dest), `${TMP_DIR}-${process.pid}-${Math.random().toString(16).slice(2)}`);
         try {
-            await fs.copyFile(srcPath, sibling, fs.constants.COPYFILE_FICLONE);
+            await cloneFile(srcPath, sibling);
             const handle = await fsp.open(sibling, 'r');
             try { await handle.sync(); } finally { await handle.close(); }
             await fs.link(sibling, dest);
@@ -457,7 +458,7 @@ export default class FileBackend extends StorageBackend {
         // place. A hardlink is therefore not a recoverable version.
         const tmp = await this.#stagingPath();
         try {
-            await fs.copyFile(src, tmp, fs.constants.COPYFILE_FICLONE);
+            await cloneFile(src, tmp);
             const checksums = await checksumFile(tmp, ['sha256']);
             if (checksums.sha256 !== sha256) throw Object.assign(new Error('File changed before retention'), { code: 'SOURCE_CHANGED' });
             const handle = await fsp.open(tmp, 'r');
